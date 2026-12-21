@@ -6,8 +6,10 @@ import type { Config } from './config/index.js';
 import type { AppDatabase } from './db/client.js';
 import { localAccess } from './middleware/local-access.js';
 import { healthRoutes } from './modules/health/routes.js';
+import { auditRoutes } from './modules/scans/routes.js';
+import { ScanService } from './modules/scans/service.js';
 
-export function createApp(config: Config, database: AppDatabase, logger: Logger) {
+export function createApp(config: Config, database: AppDatabase, logger: Logger, service = new ScanService(database, config)) {
   const app = express();
   app.disable('x-powered-by');
   app.use(helmet({
@@ -21,6 +23,7 @@ export function createApp(config: Config, database: AppDatabase, logger: Logger)
   });
   app.use('/api', express.json({ limit: '16kb' }));
   app.use('/api/health', healthRoutes(database));
+  app.use('/api', auditRoutes(config, database, service));
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Endpoint not found' } });
   });

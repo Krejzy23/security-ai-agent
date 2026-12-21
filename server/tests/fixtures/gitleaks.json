@@ -1,0 +1,4 @@
+[
+  { "RuleID": "github-pat", "File": "source/.env", "StartLine": 1, "Secret": "SYNTHETIC_SECRET_MARKER", "Match": "token=SYNTHETIC_SECRET_MARKER", "Description": "SYNTHETIC_SECRET_MARKER" },
+  { "RuleID": "github-pat", "File": "source/.env", "StartLine": 1, "Secret": "SYNTHETIC_SECRET_MARKER" }
+]

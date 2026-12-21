@@ -1,0 +1,7 @@
+{
+  "results": [
+    { "check_id": "appsec-js-eval", "path": "source/unsafe.js", "start": { "line": 1 }, "extra": { "severity": "WARNING", "message": "untrusted report content", "lines": "SYNTHETIC_SECRET_MARKER" } },
+    { "check_id": "appsec-js-eval", "path": "source/unsafe.js", "start": { "line": 1 }, "extra": { "severity": "WARNING" } }
+  ],
+  "errors": []
+}

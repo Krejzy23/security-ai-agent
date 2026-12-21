@@ -1,14 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Activity, Database, FolderOpen, History, ScanLine, Shield, ShieldAlert, RefreshCw } from 'lucide-react';
+import { Activity, Database, Shield, RefreshCw } from 'lucide-react';
 import type { HealthResponse } from '@appsec/shared';
 import { fetchHealth } from '../lib/health';
 
-const sections = [
-  { title: 'Projects', detail: 'Register authorized local projects.', icon: FolderOpen },
-  { title: 'Scanners', detail: 'Manage available security scanners.', icon: ScanLine },
-  { title: 'Findings', detail: 'Review normalized security findings.', icon: ShieldAlert },
-  { title: 'Scan history', detail: 'Inspect previous scan results.', icon: History },
-];
+import { AuditWorkspace } from '../features/audits/AuditWorkspace';
 
 export function App() {
   const [health, setHealth] = useState<HealthResponse['data'] | null>(null);
@@ -23,7 +18,6 @@ export function App() {
   }, [attempt]);
   const apiStatus = failed ? 'Unreachable' : health ? 'Connected' : 'Checking…';
   const dbStatus = health?.database === 'connected' ? 'Connected' : health || failed ? 'Unavailable' : 'Checking…';
-  const healthy = health?.status === 'ok';
   return (
     <div className="min-h-screen bg-[#101419] text-slate-100">
       <header className="border-b border-slate-800 bg-[#141a21]">
@@ -42,12 +36,7 @@ export function App() {
             <div key={label} className="rounded-xl border border-slate-800 bg-[#171e27] p-5"><div className="flex items-center gap-2 text-sm text-slate-400"><Icon size={18}/>{label}</div><p className={`mt-3 text-xl font-semibold ${value === 'Connected' ? 'text-teal-300' : 'text-slate-100'}`}>{value}</p></div>
           ))}
         </section>
-        <section className="mt-10"><h2 className="text-xl font-semibold">Audit modules</h2><p className="mt-1 text-sm text-slate-400">Available in upcoming milestones.</p>
-          <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {sections.map(({ title, detail, icon: Icon }) => <article key={title} className="rounded-xl border border-slate-800 bg-[#171e27] p-5"><Icon size={22} className="text-slate-400"/><h3 className="mt-4 font-semibold">{title}</h3><p className="mt-2 text-sm leading-6 text-slate-400">{detail}</p></article>)}
-          </div>
-        </section>
-        <p className="mt-8 text-sm text-slate-400">{healthy ? 'Platform foundation is ready.' : 'Check the local server and database migration.'} No audits have been run.</p>
+        <AuditWorkspace />
       </main>
     </div>
   );
