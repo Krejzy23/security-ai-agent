@@ -71,6 +71,20 @@
       "when": 1797943767494,
       "tag": "0009_lumpy_gateway",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797961715274,
+      "tag": "0010_absent_jasper_sitwell",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1797963072316,
+      "tag": "0011_cooing_songbird",
+      "breakpoints": true
     }
   ]
 }

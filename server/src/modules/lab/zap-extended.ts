@@ -119,18 +119,22 @@ async function finishAlerts(call: Call, signal: AbortSignal, scope: string[], ma
   if (alerts.length !== expected || z.object({ recordsToScan: number }).parse(await call('pscan/view/recordsToScan')).recordsToScan !== 0) throw new Error('Incomplete ZAP alerts');
   const latest = await readHistory(call, scope, matches, maxRequests);
   if (latest.real.length !== history.real.length || latest.placeholders !== history.placeholders) throw new Error('ZAP traffic changed while exporting alerts');
-  const rows = new Map<string, ReturnType<typeof normalizeZap>['findings'][number]>();
+  const grouped = new Map<string, typeof alerts>();
   for (const alert of alerts) {
     if (!matches(alert.url)) throw new Error('ZAP alert outside approved scope');
-    const url = new URL(alert.url);
     const canonical = mode === 'zap-active' ? scope[0]! : alert.url;
-    const finding = normalizeZap({ alerts: [{ ...alert, url: canonical }] }, canonical, runId).findings[0]!;
-    const active = mode === 'zap-active' && alert.pluginId === ACTIVE_RULE;
-    finding.fingerprint = createHash('sha256').update(JSON.stringify([mode, canonical, alert.pluginId])).digest('hex');
-    finding.relativePath = url.pathname.slice(1) || null;
-    finding.title = active ? 'ZAP reflected XSS alert 40012' : `ZAP passive alert ${alert.pluginId}`;
-    finding.description = active ? 'The approved low-strength reflected XSS rule reported an alert on the selected GET parameter. Review the redacted finding and isolated test results.' : 'Passive response analysis reported an alert during the scoped web test.';
-    rows.set(finding.fingerprint, finding);
+    const group = grouped.get(canonical) ?? [];
+    group.push({ ...alert, url: canonical });
+    grouped.set(canonical, group);
+  }
+  const rows = new Map<string, ReturnType<typeof normalizeZap>['findings'][number]>();
+  for (const [canonical, group] of grouped) {
+    for (const finding of normalizeZap({ alerts: group }, canonical, runId).findings) {
+      const pluginId = finding.ruleId.slice(4);
+      finding.fingerprint = createHash('sha256').update(JSON.stringify([mode, canonical, pluginId])).digest('hex');
+      finding.relativePath = new URL(canonical).pathname.slice(1) || null;
+      rows.set(finding.fingerprint, finding);
+    }
   }
   return { findings: [...rows.values()], summary: { total: rows.size, duplicates: alerts.length - rows.size, requests: history.real.length, syntheticHistoryEntries: history.placeholders, visitedPages: new Set(history.real.map(row => mode === 'zap-active' ? new URL(row.url).pathname : row.url)).size } };
 }

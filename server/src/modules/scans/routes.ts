@@ -9,7 +9,7 @@ import { approvedProject, InputError } from '../projects/source.js';
 import { approvedRepository } from '../projects/github.js';
 import { scannerRegistry } from '../scanners/registry.js';
 import type { ScanService } from './service.js';
-import { registerProjectSchema, startScanSchema, workflowInputSchema, bulkWorkflowSchema, vulnerabilityIdSchema, assetCriticalitySchema, cveScheduleInputSchema, securityPolicyInputSchema, ciWorkflowInputSchema, ciResultSchema } from '@appsec/shared';
+import { registerProjectSchema, startScanSchema, workflowInputSchema, bulkWorkflowSchema, vulnerabilityIdSchema, assetCriticalitySchema, cveScheduleInputSchema, securityPolicyInputSchema, ciWorkflowInputSchema, ciResultSchema, comparisonResolveInputSchema } from '@appsec/shared';
 import { aiRoutes } from '../ai/routes.js';
 import { AiService } from '../ai/service.js';
 import { memoryRoutes } from '../memory/routes.js';
@@ -19,6 +19,7 @@ import { CveMonitorService } from '../cve-monitor/service.js';
 import { SecurityPolicyService } from '../security-policies/service.js';
 import { CiHistory } from '../github-actions/history.js';
 import { exportWorkflow } from '../github-actions/workflow.js';
+import { projectTrend } from '../reports/trend.js';
 import { ReportService, renderMarkdown } from '../reports/service.js';
 
 export function auditRoutes(config: Config, database: AppDatabase, service: ScanService, ai = new AiService(database, config), monitor = new CveMonitorService(database, config, service)) {
@@ -46,6 +47,7 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
       const target = project.sourceType === 'local' ? config.lab.targets.find(item => item.projectRoot === project.sourceReference) : undefined;
       return { ...project, ...(target ? { lab: { zapUrl: target.zapUrl, zapCrawlUrls: target.zapCrawlUrls, zapActiveUrl: target.zapActiveUrl, artifact: target.artifact, dynamicAndroid: target.dynamicAndroid, expo: target.expo } } : {}) };
     }) }); });
+  router.get('/projects/:id/trend', (req, res) => { res.json({ data: projectTrend(database, z.uuid().parse(req.params.id)) }); });
   router.post('/projects', async (req, res) => {
     const input = registerProjectSchema.parse(req.body);
     const sourceType = input.sourceType === 'github' ? 'github' : 'local';
@@ -64,7 +66,7 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   router.get('/scans', (_req, res) => { res.json({ data: service.list() }); });
   router.post('/scans', async (req, res) => {
     const input = startScanSchema.parse(req.body);
-    const id = await service.start(input.projectId, input.scanners, input.branch, input.githubConsent, input.labConsent, input.activeConsent);
+    const id = await service.start(input.projectId, input.scanners, input.branch, input.githubConsent, input.labConsent, input.activeConsent, undefined, input.remoteZap);
     res.status(202).json({ data: { id } });
   });
   router.delete('/scans/:id', (req, res) => { const id = z.uuid().parse(req.params.id); monitor.reconcile(); res.json({ data: service.remove(id) }); });
@@ -124,16 +126,20 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   });
   const reports = new ReportService(database, config);
   router.get('/scans/:id/report', (req, res) => {
-    const report = reports.build(z.uuid().parse(req.params.id));
+    const report = reports.build(z.uuid().parse(req.params.id), z.uuid().optional().parse(req.query.baseline));
     const { findings: _findings, ...summary } = report;
     void _findings;
     res.json({ data: summary });
   });
+  router.get('/scans/:id/report/comparison-options', (req, res) => { res.json({ data: reports.comparisonScanOptions(z.uuid().parse(req.params.id)) }); });
+  router.get('/scans/:id/report/resolution', (req, res) => { res.json({ data: vulnerabilities.comparisonResolution(z.uuid().parse(req.params.id), z.uuid().optional().parse(req.query.baseline)) }); });
+  router.post('/scans/:id/report/resolution', (req, res) => { res.json({ data: vulnerabilities.resolveComparison(z.uuid().parse(req.params.id), comparisonResolveInputSchema.parse(req.body)) }); });
   router.get('/scans/:id/report/export', (req, res) => {
     const id = z.uuid().parse(req.params.id);
     const format = z.enum(['json', 'markdown']).parse(req.query.format);
-    const report = reports.build(id);
-    res.attachment(`appsec-scan-${id}.${format === 'json' ? 'json' : 'md'}`);
+    const baseline = z.uuid().optional().parse(req.query.baseline);
+    const report = reports.build(id, baseline);
+    res.attachment(`appsec-scan-${id}${baseline ? `-vs-${baseline}` : ''}.${format === 'json' ? 'json' : 'md'}`);
     res.type(format === 'json' ? 'application/json' : 'text/markdown');
     res.send(format === 'json' ? JSON.stringify(report, null, 2) : renderMarkdown(report));
   });

@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import { zapDetailsSchema } from './zap.js';
+export * from './zap.js';
+import { remoteZapInputSchema } from './remote-zap.js';
+export * from './remote-zap.js';
 export * from './ai.js';
 export * from './memory.js';
 export * from './report.js';
@@ -56,7 +60,8 @@ export const startScanSchema = z.object({
   labConsent: z.boolean().default(false),
   activeConsent: z.boolean().default(false),
   branch: githubBranchSchema.optional(),
-}).strict().refine(value => !value.scanners.some(id => id === 'npm-audit' || id === 'osv-scanner') || value.networkConsent).refine(value => !value.scanners.some(isLabScanner) || (value.scanners.length === 1 && value.labConsent && !value.branch && !value.githubConsent)).refine(value => !value.scanners.some(id => id === 'zap-active' || id === 'mobsf-dynamic') || value.activeConsent);
+  remoteZap: remoteZapInputSchema.optional(),
+}).strict().refine(value => !value.scanners.some(id => id === 'npm-audit' || id === 'osv-scanner') || value.networkConsent).refine(value => !value.scanners.some(isLabScanner) || (value.scanners.length === 1 && value.labConsent && !value.branch && !value.githubConsent)).refine(value => !value.scanners.some(id => id === 'zap-active' || id === 'mobsf-dynamic') || value.activeConsent).refine(value => !value.remoteZap || (value.scanners.length === 1 && value.scanners[0] === 'zap-passive' && value.labConsent && value.networkConsent && !value.activeConsent));
 export const projectSchema = z.object({
   id: z.string(), name: z.string(), sourceReference: z.string(),
   sourceType: z.enum(['local', 'github']),
@@ -70,6 +75,7 @@ export const scanSchema = z.object({
   sourceBranch: z.string().nullable(),
   sourceRevision: z.string().nullable(),
   sourceError: z.string().nullable(),
+  labTargetUrl: z.string().nullable().optional(),
 });
 export const scanDetailSchema = scanSchema.extend({
   runs: z.array(z.object({ id: z.string(), scannerId: z.string(), status: z.string(), version: z.string().nullable(), safeError: z.string().nullable(), summary: z.record(z.string(), z.number()).nullable() })),
@@ -79,5 +85,8 @@ export const findingSchema = z.object({
   packageName: z.string().nullable(), packageVersion: z.string().nullable(), relativePath: z.string().nullable(), identifiers: z.array(z.string()),
   line: z.number().nullable(), category: z.string(), originalSeverity: z.string().nullable(), confidence: z.string().nullable(), fingerprint: z.string(), scannerRunId: z.string(), redactedEvidence: z.string().nullable(),
   reviewStatus: z.enum(['unreviewed', 'confirmed', 'false_positive']),
+  zap: zapDetailsSchema.nullable().optional(),
 });
 export * from './github-actions.js';
+
+export * from './trend.js';

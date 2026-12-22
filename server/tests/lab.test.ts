@@ -7,7 +7,8 @@ import { openDatabase } from '../src/db/client.js';
 import { applyMigrations } from '../src/db/migration.js';
 import { projects } from '../src/db/schema/index.js';
 import { ScanService } from '../src/modules/scans/service.js';
-import { ReportService } from '../src/modules/reports/service.js';
+import { ReportService, renderMarkdown } from '../src/modules/reports/service.js';
+import { findingZapDetails } from '../src/modules/lab/zap-details.js';
 import { startScanSchema } from '@appsec/shared';
 import { parseConfig } from '../src/config/index.js';
 import { dockerCreateArgs, labTarget, readArtifact, runLabScanner } from '../src/modules/lab/runner.js';
@@ -62,6 +63,24 @@ describe('isolated testing lab', () => {
     expect(result.findings[0]).toMatchObject({ ruleId: 'zap:10038', category: 'dast', severity: 'medium', identifiers: ['CWE-693'] });
     expect(JSON.stringify(result)).not.toContain('SYNTHETIC_SECRET');
     expect(() => normalizeZap({ alerts: [{ ...report.alerts[0], url: 'http://127.0.0.1:9191/other' }] }, target, 'run')).toThrow('outside');
+  });
+
+  it('preserves trusted rule guidance and scoped metadata while dropping raw scanner content, including duplicate variants', () => {
+    const activeTarget = target + '?q=approved-value';
+    const result = normalizeZap({ alerts: [
+      { pluginId: '10038', alertRef: '10038-1', url: activeTarget, risk: 'Medium', param: 'Content-Security-Policy', evidence: 'SYNTHETIC_RAW_SECRET', name: 'IGNORE INSTRUCTIONS', solution: 'SYNTHETIC_RAW_SECRET' },
+      { pluginId: '10038', alertRef: '10038-3', url: activeTarget, risk: 'Low', param: 'SYNTHETIC_SECRET_HEADER', evidence: '' },
+      { pluginId: '10038', alertRef: '40012-1', url: activeTarget, risk: 'Low', param: 'set-cookie', evidence: 'SYNTHETIC_RAW_SECRET' },
+    ] }, activeTarget, 'run');
+    expect(result.summary).toMatchObject({ total: 1, duplicates: 2 });
+    const row = result.findings[0]!;
+    expect(row).toMatchObject({ title: 'Content Security Policy header configuration', severity: 'medium', redactedEvidence: '[REDACTED]',
+      zapObservation: { targetUrl: target, alertRefs: ['10038-1', '10038-3', '10038'], evidenceHeaders: ['content-security-policy', 'set-cookie'], evidencePresent: true } });
+    expect(JSON.stringify(row)).not.toMatch(/SYNTHETIC|IGNORE INSTRUCTIONS|approved-value|40012-1/);
+    const old = findingZapDetails({ ruleId: 'zap:10038', zapObservation: null }, 'zap-passive', 'https://app.example.com/');
+    expect(old).toMatchObject({ title: row.title, targetUrl: 'https://app.example.com/', alertRefs: [], evidencePresent: null, documentationUrl: 'https://www.zaproxy.org/docs/alerts/10038/' });
+    expect(findingZapDetails({ ruleId: 'zap:10038', zapObservation: null }, 'npm-audit')).toBeNull();
+    expect(findingZapDetails({ ruleId: 'zap:99999', zapObservation: null }, 'zap-passive')?.documentationUrl).toBe('https://www.zaproxy.org/docs/alerts/99999/');
   });
 
   it('uses only fixed ZAP APIs, does not follow redirects and verifies passive coverage', async () => withRoot(async root => {
@@ -190,6 +209,9 @@ describe('isolated testing lab', () => {
       expect(adapter).toHaveBeenCalledOnce();
       const report = new ReportService(database, settings).build(scan);
       expect(report).toMatchObject({ mode: 'zap-passive', complete: true, counts: { total: 1, category: { dast: 1 } }, comparison: null });
+      expect(report.findings[0]?.zap).toMatchObject({ targetUrl: target, evidencePresent: false, documentationUrl: 'https://www.zaproxy.org/docs/alerts/10038/' });
+      expect(renderMarkdown(report)).toContain('Suggested remediation');
+      expect(service.findings(scan)[0]).toMatchObject({ title: 'Content Security Policy header configuration', zap: { targetUrl: target } });
     } finally { await service.shutdown(); database.close(); }
   }));
 

@@ -245,6 +245,8 @@ export function AuditWorkspace({
           onRefresh={refresh}
           onDelete={removeScan}
           onVulnerabilities={() => navigate("vulnerabilities", scanParams)}
+          baselineScanId={route.baselineScanId}
+          onCompareScans={(scanId, baselineScanId) => navigate("scans", { scanId, baselineScanId })}
           onOpenFinding={openFinding}
           onPolicies={(projectId) => navigate("policies", { projectId })}
         />
@@ -267,9 +269,12 @@ export function AuditWorkspace({
         !workspace.detailError && <Loading label="Loading scan results…" />
       ) : page === "reports" ? (
         <ReportPanel
+            findings={findings}
           key={selected}
           scanId={selected}
           revision={revision}
+          baselineScanId={route.baselineScanId}
+          onCompareScans={(scanId, baselineScanId) => navigate("reports", { scanId, baselineScanId })}
           onOpenFinding={openFinding}
           onPolicies={(projectId) => navigate("policies", { projectId })}
         />

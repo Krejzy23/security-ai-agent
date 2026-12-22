@@ -75,6 +75,23 @@ describe('approved AI workflow', () => {
     expect(draft.context).not.toContain('synthetic-server-key');
     expect(generate).not.toHaveBeenCalled();
   });
+  it('prepares actionable ZAP rule guidance without exposing URL, source, scanner prose or raw evidence, and requires approval', async () => {
+    const run = database.db.select().from(scannerRuns).where(eq(scannerRuns.scanId, scanId)).get()!;
+    database.db.update(scannerRuns).set({ scannerId: 'zap-passive' }).where(eq(scannerRuns.id, run.id)).run();
+    database.db.update(scans).set({ mode: 'zap-passive', selectedScanners: ['zap-passive'], labTargetUrl: 'https://private.example.com/' }).where(eq(scans.id, scanId)).run();
+    database.db.update(findings).set({ category: 'dast', ruleId: 'zap:10038', zapObservation: { targetUrl: 'https://private.example.com/', alertRefs: ['10038-1'], evidenceHeaders: ['content-security-policy'], evidencePresent: true } }).where(eq(findings.id, findingId)).run();
+    const draft = service.draft(scanId, findingId, 'ollama');
+    const context = JSON.parse(draft.context).finding;
+    expect(context).toMatchObject({ scanner: 'zap-passive', category: 'dast', ruleId: 'zap:10038', zap: {
+      title: 'Content Security Policy header configuration', alertRefs: ['10038-1'], evidenceHeaders: ['content-security-policy'], evidencePresent: true, targetKind: 'deployed HTTPS website',
+    } });
+    expect(context.zap.remediation).toContain('Content-Security-Policy');
+    expect(draft.context).not.toMatch(/SYNTHETIC_SECRET|private.example.com|ignore previous|private\/source/);
+    expect(generate).not.toHaveBeenCalled();
+    service.approve(draft.id, false, false);
+    await vi.waitFor(() => expect(service.get(draft.id).status).toBe('completed'));
+    expect(generate).toHaveBeenCalledOnce();
+  });
   it('requires both cloud and paid consent, dispatches once and persists actual usage', async () => {
     const draft = service.draft(scanId, findingId, 'openai');
     expect(() => service.approve(draft.id, true, false)).toThrow('explicit approval');

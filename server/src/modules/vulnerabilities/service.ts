@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 import { count, desc, eq, sql } from 'drizzle-orm';
-import type { AssetCriticality, BulkWorkflowInput, RetestObservation, Vulnerability, VulnerabilityInventory, Workflow, WorkflowInput } from '@appsec/shared';
+import type { AssetCriticality, BulkWorkflowInput, ComparisonResolution, ComparisonResolveInput, RetestObservation, Vulnerability, VulnerabilityInventory, Workflow, WorkflowInput } from '@appsec/shared';
 import type { AppDatabase } from '../../db/client.js';
 import type { Config } from '../../config/index.js';
 import { assetRisks, findings, projects, scans, scannerRuns, vulnerabilityWorkflowEvents, vulnerabilityWorkflows } from '../../db/schema/index.js';
 import { redactText } from '../ai/context.js';
 import { InputError } from '../projects/source.js';
+import { ReportService, npmDependencyKey } from '../reports/service.js';
+import { findingZapDetails } from '../lab/zap-details.js';
 
 const dependencyScanners = new Set(['npm-audit', 'osv-scanner']);
 type Run = typeof scannerRuns.$inferSelect;
@@ -96,7 +98,7 @@ export class VulnerabilityService {
         const vector = finding.cvssVector ?? (/^CVSS_V[234]:[A-Za-z0-9:/.+_()-]{1,200}$/.test(finding.originalSeverity ?? '') ? finding.originalSeverity : null);
         observed.set(id, { key, fingerprint: finding.fingerprint, item: {
           id, projectId: scan.projectId, branch: scan.sourceBranch, mode: scan.mode, scannerId: run.scannerId,
-          findingId: finding.id, scanId: scan.id, title: this.safe(finding.title), severity: finding.severity,
+          findingId: finding.id, scanId: scan.id, title: this.safe(findingZapDetails(finding, run.scannerId, scan.labTargetUrl)?.title ?? finding.title), severity: finding.severity,
           packageName: finding.packageName === null ? null : this.safe(finding.packageName),
           packageVersion: finding.packageVersion === null ? null : this.safe(finding.packageVersion),
           relativePath: finding.relativePath === null || /^(?:[A-Za-z]:|[/\\])/.test(finding.relativePath) || finding.relativePath.split(/[/\\]/).includes('..') ? null : this.safe(finding.relativePath),
@@ -179,6 +181,63 @@ export class VulnerabilityService {
         if (!item) throw new InputError('NOT_FOUND', 'Vulnerability not found', 404);
         return { id: target.id, workflow: this.save(item, { ...item.workflow, ...input.patch, reason: input.reason, expectedUpdatedAt: target.expectedUpdatedAt }) };
       });
+    });
+  }
+
+  private comparisonResolutionState(scanId: string, baselineScanId?: string) {
+    const report = new ReportService(this.database, this.config).build(scanId, baselineScanId);
+    const comparison = report.comparison;
+    if (!comparison) throw new InputError('COMPARISON_UNAVAILABLE', 'A previous comparable static scan is required', 409);
+    if (!comparison.sameBranch) throw new InputError('COMPARISON_SCOPE', 'Resolve findings only from a comparable retest on the same branch', 409);
+    const db = this.database.db;
+    const previous = db.select().from(scans).where(eq(scans.id, comparison.previousScanId)).get();
+    if (!previous) throw new InputError('COMPARISON_CHANGED', 'Comparison changed. Refresh and retry.', 409);
+    const previousFindings = db.select({ id: findings.id, fingerprint: findings.fingerprint, scannerId: scannerRuns.scannerId }).from(findings)
+      .innerJoin(scannerRuns, eq(findings.scannerRunId, scannerRuns.id)).where(eq(scannerRuns.scanId, previous.id)).all();
+    const previousIds = new Map(previousFindings.map(({ id, fingerprint, scannerId }) => [id, identity(scope(previous, scannerId), fingerprint)]));
+    const items = new Map(this.inventory().findings.map(item => [item.id, item]));
+    const currentDependencies = new Set(report.findings.map(npmDependencyKey).filter(key => key !== null));
+    const entries: ComparisonResolution['entries'] = comparison.notObservedFindings.map(finding => {
+      const vulnerabilityId = previousIds.get(finding.findingId) ?? null;
+      const item = vulnerabilityId ? items.get(vulnerabilityId) : undefined;
+      const dependencyKey = npmDependencyKey(finding);
+      // An absent fingerprint is insufficient if the same npm rule remains at its dependency location (including ambiguous occurrences).
+      const reason = !item ? 'unavailable' : item.latestScanId !== scanId || item.observation !== 'not_observed' ? 'newer_retest' :
+        dependencyKey && currentDependencies.has(dependencyKey) ? 'still_reported' : item.workflow.status === 'resolved' ? 'already_resolved' : null;
+      return { findingId: finding.findingId, vulnerabilityId, status: item?.workflow.status ?? null,
+        updatedAt: item?.workflow.updatedAt ?? null, eligible: reason === null, reason };
+    });
+    return { previousScanId: comparison.previousScanId, entries, items };
+  }
+
+  comparisonResolution(scanId: string, baselineScanId?: string): ComparisonResolution {
+    return this.database.db.transaction(() => {
+      const { previousScanId, entries } = this.comparisonResolutionState(scanId, baselineScanId);
+      return { previousScanId, entries };
+    });
+  }
+
+  resolveComparison(scanId: string, input: ComparisonResolveInput): ComparisonResolution {
+    return this.database.db.transaction(() => {
+      // Recalculate both the comparison and the latest vulnerability observations inside the write transaction.
+      const { previousScanId, entries, items } = this.comparisonResolutionState(scanId, input.previousScanId);
+      const byFindingId = new Map(entries.map(entry => [entry.findingId, entry]));
+      const updates = input.targets.map(target => {
+        const entry = byFindingId.get(target.findingId);
+        const item = entry?.vulnerabilityId ? items.get(entry.vulnerabilityId) : undefined;
+        if (!entry?.eligible || !item) throw new InputError('RETEST_REQUIRED', 'A selected finding is no longer eligible for resolution. Refresh and review the latest retest.', 409);
+        if (target.expectedUpdatedAt !== item.workflow.updatedAt) throw new InputError('WORKFLOW_CONFLICT', 'Workflow changed. Refresh and retry.', 409);
+        return { entry, item, expectedUpdatedAt: target.expectedUpdatedAt };
+      });
+      for (const { entry, item, expectedUpdatedAt } of updates) {
+        const workflow = this.save(item, { ...item.workflow, status: 'resolved', expectedUpdatedAt,
+          reason: `Confirmed from comparable retest ${scanId} against ${previousScanId}` });
+        entry.status = workflow.status;
+        entry.updatedAt = workflow.updatedAt;
+        entry.eligible = false;
+        entry.reason = 'already_resolved';
+      }
+      return { previousScanId, entries };
     });
   }
 

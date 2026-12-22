@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { request } from 'node:http';
 import { eq } from 'drizzle-orm';
-import { reportSummarySchema } from '@appsec/shared';
+import { reportSummarySchema, comparisonScanOptionsSchema, projectTrendSchema } from '@appsec/shared';
 import pino from 'pino';
 import { openDatabase } from '../src/db/client.js';
 import type { AppDatabase } from '../src/db/client.js';
@@ -10,6 +10,7 @@ import { applyMigrations } from '../src/db/migration.js';
 import { projects, scans, scannerRuns, findings } from '../src/db/schema/index.js';
 import { parseConfig } from '../src/config/index.js';
 import { ReportService, renderMarkdown } from '../src/modules/reports/service.js';
+import { projectTrend } from '../src/modules/reports/trend.js';
 import { createApp } from '../src/app.js';
 
 describe('scan reporting', () => {
@@ -36,25 +37,119 @@ describe('scan reporting', () => {
     return id;
   }
   function finding(runId: string, fingerprint: string, title = 'Fixture vulnerability') {
-    database.db.insert(findings).values({ id: randomUUID(), scannerRunId: runId, fingerprint, ruleId: 'fixture-rule', category: 'sca', severity: 'high', originalSeverity: 'HIGH', title,
-      description: 'Untrusted [text](https://bad.invalid) and synthetic-server-key', relativePath: '/private/sensitive.js', redactedEvidence: 'SYNTHETIC_RAW_SECRET', reviewStatus: 'confirmed', identifiers: [] }).run();
+    const id = randomUUID();
+    database.db.insert(findings).values({ id, scannerRunId: runId, fingerprint, ruleId: 'fixture-rule', category: 'sca', severity: 'high', originalSeverity: 'HIGH', title,
+      description: 'Untrusted [text](https://bad.invalid) and synthetic-server-key', relativePath: '/private/sensitive.js', redactedEvidence: 'SYNTHETIC_RAW_SECRET', reviewStatus: 'confirmed', identifiers: ['CWE-79'], packageName: 'fixture-package', packageVersion: '1.2.3' }).run();
+    return id;
   }
+  it('tracks historical counts by scanner and distinguishes incomplete runs from zero findings', () => {
+    const first = scan('2026-01-01');
+    const second = scan('2026-01-02', 'failed');
+    const third = scan('2026-01-03', 'completed', null, ['npm-audit']);
+    scan('2026-01-04', 'running');
+    const original = run(first, 'npm-audit', '10.9.8');
+    finding(original, 'original');
+    const semgrep = run(first, 'semgrep', '1.190.0');
+    finding(semgrep, 'semgrep');
+    const partialNpm = run(second, 'npm-audit', '10.9.8');
+    const failed = run(second, 'semgrep', '1.190.0', 'failed');
+    finding(failed, 'failed-output');
+    const clean = run(third, 'npm-audit', '10.9.8');
+    for (const id of [original, semgrep, partialNpm, clean]) {
+      database.db.update(scannerRuns).set({ summary: { adapterRevision: 1 } }).where(eq(scannerRuns.id, id)).run();
+    }
+    const trend = projectTrendSchema.parse(projectTrend(database, project));
+    expect(trend.scans.map(row => row.scanId)).toEqual([first, second, third]);
+    expect(trend.scans[0]?.all?.counts).toMatchObject({ total: 2, high: 2 });
+    expect(trend.scans[1]?.all).toBeNull();
+    expect(trend.scans[1]?.scanners).toEqual([
+      expect.objectContaining({ scannerId: 'npm-audit', measurement: expect.objectContaining({ counts: expect.objectContaining({ total: 0 }) }) }),
+      { scannerId: 'semgrep', measurement: null },
+    ]);
+    expect(trend.scans[2]?.all?.counts.total).toBe(0);
+    expect(trend.scans[2]?.all?.coverage).toEqual([{ scannerId: 'npm-audit', version: '10.9.8', adapterRevision: 1 }]);
+    database.db.update(scannerRuns).set({ summary: { exceptions: 1, adapterRevision: 1 } }).where(eq(scannerRuns.id, clean)).run();
+    expect(projectTrend(database, project).scans[2]?.all).toBeNull();
+    expect(() => projectTrend(database, randomUUID())).toThrow('Project not found');
+  });
   it('compares only matching completed scanner versions within project and branch', () => {
     const before = scan('2026-01-01');
     const after = scan('2026-01-02', 'failed');
     const old = run(before, 'npm-audit', '10.9.8');
-    finding(old, 'unchanged');
-    finding(old, 'missing');
+    const previousUnchanged = finding(old, 'unchanged');
+    const missing = finding(old, 'missing');
     finding(run(before, 'semgrep', '1.190.0'), 'never-claim-fixed');
     const current = run(after, 'npm-audit', '10.9.8');
-    finding(current, 'unchanged');
-    finding(current, 'new');
+    const currentUnchanged = finding(current, 'unchanged');
+    const added = finding(current, 'new');
     run(after, 'semgrep', '1.190.0', 'failed');
     const report = service.build(after);
     expect(report.complete).toBe(false);
     expect(report.counts).toMatchObject({ total: 2, severity: { high: 2 }, review: { confirmed: 2 } });
     expect(report.comparison).toMatchObject({ previousScanId: before, comparableScanners: ['npm-audit'], excludedScanners: ['semgrep'], newCount: 1, unchangedCount: 1, notObservedCount: 1 });
     expect(JSON.stringify(report.comparison)).not.toContain('never-claim-fixed');
+    expect(report.comparison?.unchangedFindings).toEqual([expect.objectContaining({ findingId: currentUnchanged, previousFindingId: previousUnchanged, severity: 'high', ruleId: 'fixture-rule', packageName: 'fixture-package', packageVersion: '1.2.3', identifiers: ['CWE-79'], relativePath: null })]);
+    expect(report.comparison?.notObservedFindings).toEqual([expect.objectContaining({ findingId: missing, fingerprint: 'missing' })]);
+    expect(report.comparison?.newFindings).toEqual([expect.objectContaining({ findingId: added, fingerprint: 'new' })]);
+    expect(reportSummarySchema.parse(report).comparison?.unchangedFindings).toHaveLength(1);
+    expect(renderMarkdown(report)).toContain('Still present:');
+    expect(JSON.stringify(report.comparison)).not.toContain('SYNTHETIC_RAW_SECRET');
+    expect(JSON.stringify(report.comparison)).not.toContain('/private/');
+  });
+  it('compares any chronologically ordered finished static pair from the same project and preserves the automatic baseline', () => {
+    const first = scan('2026-01-01', 'completed', 'main');
+    const second = scan('2026-01-02', 'completed', 'main');
+    const branch = scan('2026-01-02', 'completed', 'feature');
+    const newest = scan('2026-01-03', 'completed', 'main');
+    const pending = scan('2026-01-04', 'running', 'main');
+    const lab = scan('2026-01-01');
+    database.db.update(scans).set({ mode: 'zap-passive' }).where(eq(scans.id, lab)).run();
+    finding(run(first, 'npm-audit', '10.9.8'), 'old-only');
+    finding(run(second, 'npm-audit', '10.9.8'), 'latest');
+    finding(run(branch, 'npm-audit', '10.9.8'), 'branch-only');
+    finding(run(newest, 'npm-audit', '10.9.8'), 'latest');
+    const otherProject = randomUUID();
+    database.db.insert(projects).values({ id: otherProject, name: 'Other', sourceType: 'local', sourceReference: '/other', createdAt: '2026-01-01', updatedAt: '2026-01-01' }).run();
+    const other = scan('2026-01-01');
+    database.db.update(scans).set({ projectId: otherProject }).where(eq(scans.id, other)).run();
+    const options = comparisonScanOptionsSchema.parse(service.comparisonScanOptions(newest));
+    expect(options.map(item => item.id)).toEqual([newest, branch, second, first]);
+    expect(service.build(newest).comparison).toMatchObject({ previousScanId: second, sameBranch: true, unchangedCount: 1 });
+    const custom = service.build(newest, first);
+    expect(custom.comparison).toMatchObject({ previousScanId: first, sameBranch: true, previousBranch: 'main', currentBranch: 'main', newCount: 1, notObservedCount: 1, unchangedCount: 0 });
+    const crossBranch = service.build(newest, branch);
+    expect(crossBranch.comparison).toMatchObject({ previousScanId: branch, sameBranch: false, previousBranch: 'feature', currentBranch: 'main', newCount: 1, notObservedCount: 1 });
+    expect(renderMarkdown(crossBranch)).toContain('Cross-branch comparison');
+    for (const invalid of [newest, pending, lab, other, randomUUID()]) expect(() => service.build(newest, invalid)).toThrow('earlier finished static scan');
+    expect(() => service.build(first, newest)).toThrow('earlier finished static scan');
+    // Identical timestamps still use insertion order.
+    expect(service.build(branch, second).comparison?.previousScanId).toBe(second);
+    expect(() => service.build(second, branch)).toThrow('earlier finished static scan');
+  });
+  it('retains a uniquely matching npm advisory after a package upgrade while distinguishing new and absent findings', () => {
+    const before = scan('2026-01-01', 'completed', null, ['npm-audit']);
+    const after = scan('2026-01-02', 'completed', null, ['npm-audit']);
+    const old = run(before, 'npm-audit', '10.9.8');
+    const current = run(after, 'npm-audit', '10.9.8');
+    const dependency = (runId: string, fingerprint: string, ruleId: string, version: string, relativePath = 'node_modules/fixture-package') => {
+      const id = finding(runId, fingerprint);
+      database.db.update(findings).set({ ruleId, packageName: 'fixture-package', packageVersion: version, relativePath }).where(eq(findings.id, id)).run();
+      return id;
+    };
+    const previousId = dependency(old, 'before-upgrade', 'npm:1234', '1.2.3');
+    const currentId = dependency(current, 'after-upgrade', 'npm:1234', '1.2.4');
+    dependency(old, 'removed', 'npm:1235', '1.2.3');
+    dependency(current, 'new-advisory', 'npm:1236', '1.2.4');
+    dependency(old, 'old-location', 'npm:1237', '1.2.3', 'node_modules/old/node_modules/fixture-package');
+    dependency(current, 'new-location', 'npm:1237', '1.2.4', 'node_modules/new/node_modules/fixture-package');
+    dependency(old, 'ambiguous1', 'npm:1238', '1.2.3');
+    dependency(old, 'ambiguous2', 'npm:1238', '1.2.2');
+    dependency(current, 'ambiguous-current', 'npm:1238', '1.2.4');
+    const report = service.build(after);
+    expect(report.comparison).toMatchObject({ newCount: 3, notObservedCount: 4, unchangedCount: 1 });
+    expect(report.comparison?.unchangedFindings).toEqual([expect.objectContaining({ findingId: currentId, previousFindingId: previousId, previousPackageVersion: '1.2.3', packageVersion: '1.2.4', matchType: 'dependency' })]);
+    expect(report.comparison?.notObservedFindings.map(item => item.fingerprint)).toEqual(expect.arrayContaining(['removed', 'old-location', 'ambiguous1', 'ambiguous2']));
+    expect(renderMarkdown(report)).toContain('Version changed from');
   });
   it('excludes changed versions and different branches', () => {
     const before = scan('2026-01-01');
@@ -124,8 +219,16 @@ describe('scan reporting', () => {
       const url = `/api/scans/${id}/report/export?format=json`;
       expect((await call(url)).status).toBe(401);
       expect((await call(`/api/scans/${id}/report`)).status).toBe(401);
+      expect((await call(`/api/scans/${id}/report/comparison-options`)).status).toBe(401);
       const session = await call('/api/session', { 'X-AppSec-Client': '1' });
       const headers = { Authorization: `Bearer ${JSON.parse(session.text).data.token}` };
+      const trendUrl = `/api/projects/${project}/trend`;
+      expect((await call(trendUrl)).status).toBe(401);
+      const trendResponse = await call(trendUrl, headers);
+      expect(trendResponse.status).toBe(200);
+      expect(projectTrendSchema.parse(JSON.parse(trendResponse.text).data).projectId).toBe(project);
+      expect((await call('/api/projects/invalid/trend', headers)).status).toBe(400);
+      expect((await call(`/api/projects/${randomUUID()}/trend`, headers)).status).toBe(404);
       const json = await call(url, headers);
       expect(json.status).toBe(200);
       expect(json.headers['content-disposition']).toContain(`appsec-scan-${id}.json`);
@@ -138,6 +241,17 @@ describe('scan reporting', () => {
       const markdown = await call(`/api/scans/${id}/report/export?format=markdown`, headers);
       expect(markdown.headers['content-type']).toContain('text/markdown');
       expect(markdown.text).toContain('# AppSec scan report');
+      const earlier = scan('2025-12-01');
+      const selectedUrl = `/api/scans/${id}/report?baseline=${earlier}`;
+      expect((await call(selectedUrl)).status).toBe(401);
+      expect(JSON.parse((await call(selectedUrl, headers)).text).data.comparison.previousScanId).toBe(earlier);
+      const explicitExport = await call(`${url}&baseline=${earlier}`, headers);
+      expect(JSON.parse(explicitExport.text).comparison.previousScanId).toBe(earlier);
+      expect(explicitExport.headers['content-disposition']).toContain(`-vs-${earlier}`);
+      expect(comparisonScanOptionsSchema.parse(JSON.parse((await call(`/api/scans/${id}/report/comparison-options`, headers)).text).data).map(item => item.id)).toEqual([id, earlier]);
+      expect((await call(`/api/scans/${id}/report?baseline=invalid`, headers)).status).toBe(400);
+      expect((await call(`/api/scans/${id}/report?baseline=${id}`, headers)).status).toBe(409);
+
       expect((await call(`/api/scans/${active}/report`, headers)).status).toBe(409);
       expect((await call(`/api/scans/${id}/report/export?format=html`, headers)).status).toBe(400);
     } finally { if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); }

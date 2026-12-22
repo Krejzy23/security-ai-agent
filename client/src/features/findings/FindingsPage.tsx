@@ -5,6 +5,7 @@ import {
   BookOpenCheck,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Search,
 } from "lucide-react";
 import type { Finding, ScanDetail } from "../../lib/audit";
@@ -40,6 +41,8 @@ export function filterFindings(
           row.packageName,
           row.packageVersion,
           row.relativePath,
+          row.zap?.targetUrl,
+          ...(row.zap?.alertRefs ?? []),
           ...row.identifiers,
         ].some((value) => value?.toLowerCase().includes(q)),
     )
@@ -106,7 +109,9 @@ export function FindingsPage({
         {severities.map((value) => (
           <button
             key={value}
-            className={`app-stat text-left ${severity === value ? "ring-1 ring-teal-400" : ""}`}
+            className={`app-stat text-left ${
+              severity === value ? "ring-1 ring-teal-400" : ""
+            }`}
             onClick={() => {
               setSeverity(severity === value ? "all" : value);
               setPage(0);
@@ -238,6 +243,11 @@ export function FindingsPage({
                             : ""}
                           {finding.ruleId}
                         </p>
+                        {finding.zap?.targetUrl && (
+                          <p className="mt-1 break-all text-xs text-slate-400">
+                            {finding.zap.targetUrl}
+                          </p>
+                        )}
                       </td>
                       <td className="text-xs">
                         <p>
@@ -281,7 +291,10 @@ export function FindingsPage({
         <div className="mt-4 flex items-center justify-between gap-2 text-xs text-slate-400">
           <p>
             {rows.length
-              ? `${currentPage * PAGE_SIZE + 1}–${Math.min(rows.length, (currentPage + 1) * PAGE_SIZE)} of ${rows.length}`
+              ? `${currentPage * PAGE_SIZE + 1}–${Math.min(
+                  rows.length,
+                  (currentPage + 1) * PAGE_SIZE,
+                )} of ${rows.length}`
               : "0 findings"}
           </p>
           <div className="flex items-center gap-2">
@@ -322,6 +335,48 @@ export function FindingsPage({
             <p className="mt-4 text-sm leading-relaxed text-slate-300">
               {active.description}
             </p>
+            {active.zap && (
+              <div className="mt-4 space-y-3">
+                <div className="grid gap-3 lg:grid-cols-2">
+                  <div className="rounded-lg border border-slate-700/70 bg-slate-950/25 p-4">
+                    <p className="app-kicker">Potential impact</p>
+                    <p className="mt-2 text-sm leading-relaxed text-slate-300">
+                      {active.zap.impact}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-teal-700/40 bg-teal-950/20 p-4">
+                    <p className="app-kicker">Suggested remediation</p>
+                    <p className="mt-2 text-sm leading-relaxed text-slate-200">
+                      {active.zap.remediation}
+                    </p>
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-700/70 p-4 text-sm">
+                  <p className="app-kicker">Affected web endpoint</p>
+                  <p className="mt-2 break-all font-mono text-slate-200">
+                    {active.zap.targetUrl ??
+                      "URL was not recorded in this historical scan"}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    DAST finding from an HTTP observation. Source file and line
+                    require separate code review.
+                  </p>
+                  <p className="mt-3 app-kicker">Alert references</p>
+                  <p className="mt-1 text-slate-300">
+                    {active.zap.alertRefs.join(", ") ||
+                      "Rule-level reference only (historical scan)"}
+                  </p>
+                  <a
+                    className="mt-3 inline-flex items-center gap-2 text-teal-300 underline underline-offset-2"
+                    href={active.zap.documentationUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    ZAP rule documentation <ExternalLink size={14} />
+                  </a>
+                </div>
+              </div>
+            )}
             <div className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
               <div>
                 <p className="app-kicker">Scanner provenance</p>
@@ -340,21 +395,25 @@ export function FindingsPage({
                   {active.originalSeverity ?? "—"} · {active.confidence ?? "—"}
                 </p>
               </div>
-              <div>
-                <p className="app-kicker">Location</p>
-                <p className="mt-1 break-all font-mono text-xs text-slate-300">
-                  {active.relativePath ?? "—"}
-                  {active.line ? `:${active.line}` : ""}
-                </p>
-              </div>
-              <div>
-                <p className="app-kicker">Package</p>
-                <p className="mt-1 break-all">
-                  {active.packageName
-                    ? `${active.packageName}@${active.packageVersion}`
-                    : "—"}
-                </p>
-              </div>
+              {!active.zap && (
+                <>
+                  <div>
+                    <p className="app-kicker">Location</p>
+                    <p className="mt-1 break-all font-mono text-xs text-slate-300">
+                      {active.relativePath ?? "—"}
+                      {active.line ? `:${active.line}` : ""}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="app-kicker">Package</p>
+                    <p className="mt-1 break-all">
+                      {active.packageName
+                        ? `${active.packageName}@${active.packageVersion}`
+                        : "—"}
+                    </p>
+                  </div>
+                </>
+              )}
               <div>
                 <p className="app-kicker">Identifiers</p>
                 <p className="mt-1 break-all text-slate-300">
@@ -364,8 +423,20 @@ export function FindingsPage({
               <div>
                 <p className="app-kicker">Evidence</p>
                 <p className="mt-1 text-slate-400">
-                  {active.redactedEvidence ?? "No evidence stored"}
+                  {active.zap
+                    ? active.zap.evidencePresent === null
+                      ? "Historical scanner evidence was not retained."
+                      : active.zap.evidencePresent
+                        ? "Scanner-reported evidence [REDACTED]"
+                        : "Scanner did not provide an evidence value."
+                    : active.redactedEvidence ?? "No evidence stored"}
                 </p>
+                {active.zap && active.zap.evidenceHeaders.length > 0 && (
+                  <p className="mt-1 break-words text-xs text-slate-300">
+                    Affected headers: {active.zap.evidenceHeaders.join(", ")} ·
+                    values redacted
+                  </p>
+                )}
               </div>
             </div>
             <div className="mt-5 flex flex-wrap gap-2">
@@ -373,7 +444,8 @@ export function FindingsPage({
                 <BookOpenCheck size={16} /> Human review
               </button>
               <button className={secondary} onClick={() => onAi(active.id)}>
-                <Bot size={16} /> AI assessment
+                <Bot size={16} />{" "}
+                {active.zap ? "Propose AI fix" : "AI assessment"}
               </button>
             </div>
           </Panel>

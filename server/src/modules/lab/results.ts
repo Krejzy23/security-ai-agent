@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { zapRuleDetails } from '@appsec/shared';
+import { mergeZapObservations, zapObservation } from './zap-details.js';
 import { stripVTControlCharacters } from 'node:util';
 import type { findings } from '../../db/schema/index.js';
 
@@ -7,7 +9,7 @@ type Finding = typeof findings.$inferInsert;
 const fingerprint = (...values: unknown[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const alertSchema = z.object({
   pluginId: z.string().regex(/^\d{1,10}$/), url: z.string().max(512),
-  risk: z.enum(['High', 'Medium', 'Low', 'Informational']), cweid: z.string().regex(/^-?\d{1,8}$/).optional(),
+  risk: z.enum(['High', 'Medium', 'Low', 'Informational']), alertRef: z.unknown().optional(), param: z.unknown().optional(), evidence: z.unknown().optional(), cweid: z.string().regex(/^-?\d{1,8}$/).optional(),
 });
 const zapMessageSchema = z.object({
   type: z.coerce.number().int(), rtt: z.coerce.number().int().nonnegative(),
@@ -46,13 +48,20 @@ export function normalizeZap(data: unknown, target: string, runId: string) {
   for (const alert of alerts) {
     if (alert.url !== target) throw new Error('ZAP alert outside exact target');
     const key = fingerprint('zap-passive', target, alert.pluginId);
+    const previous = rows.get(key);
+    const rule = zapRuleDetails(`zap:${alert.pluginId}`)!;
+    const observed = zapObservation(target, alert.pluginId, alert.alertRef, alert.param, alert.evidence);
+    const observation = previous?.zapObservation ? mergeZapObservations(previous.zapObservation, observed) : observed;
+    const severity = alert.risk === 'Informational' ? 'info' : alert.risk.toLowerCase() as 'high' | 'medium' | 'low';
+    const rank = ['info', 'low', 'medium', 'high'];
+    const keepPrevious = previous && rank.indexOf(previous.severity) > rank.indexOf(severity);
+    const identifiers = [...new Set([...(previous?.identifiers ?? []), ...(alert.cweid && Number(alert.cweid) > 0 ? [`CWE-${alert.cweid}`] : [])])];
     rows.set(key, {
-      id: randomUUID(), scannerRunId: runId, fingerprint: key, ruleId: `zap:${alert.pluginId}`,
-      severity: alert.risk === 'Informational' ? 'info' : alert.risk.toLowerCase() as 'high' | 'medium' | 'low',
-      originalSeverity: alert.risk, category: 'dast', title: `ZAP passive alert ${alert.pluginId}`,
-      description: 'Passive response analysis reported an alert. Inspect the rule in the isolated ZAP instance.',
-      confidence: 'scanner-reported', identifiers: alert.cweid && Number(alert.cweid) > 0 ? [`CWE-${alert.cweid}`] : [],
-      redactedEvidence: '[REDACTED]',
+      id: previous?.id ?? randomUUID(), scannerRunId: runId, fingerprint: key, ruleId: `zap:${alert.pluginId}`,
+      severity: keepPrevious ? previous.severity : severity,
+      originalSeverity: keepPrevious ? previous.originalSeverity : alert.risk, category: 'dast', title: rule.title,
+      description: rule.description,
+      confidence: 'scanner-reported', identifiers, redactedEvidence: '[REDACTED]', zapObservation: observation,
     });
   }
   return { findings: [...rows.values()], summary: { total: rows.size, duplicates: alerts.length - rows.size, requests: 1 } };

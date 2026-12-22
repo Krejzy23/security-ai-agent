@@ -7,19 +7,30 @@ const counts = z.object({
   review: z.record(z.string(), z.number()),
   category: z.record(z.string(), z.number()),
 });
+const comparisonFinding = z.object({
+  findingId: z.string(), scannerId: z.string(), fingerprint: z.string(), title: z.string(),
+  severity: z.string(), ruleId: z.string(), packageName: z.string().nullable(), packageVersion: z.string().nullable(),
+  relativePath: z.string().nullable(), line: z.number().nullable(), identifiers: z.array(z.string()),
+});
 const comparison = z.object({
-  previousScanId: z.string(), previousCreatedAt: z.string(),
+  previousScanId: z.string(), previousCreatedAt: z.string(), previousBranch: z.string().nullable(), currentBranch: z.string().nullable(), sameBranch: z.boolean(),
   comparableScanners: z.array(z.string()), excludedScanners: z.array(z.string()),
   newCount: z.number(), unchangedCount: z.number(), notObservedCount: z.number(),
-  newFindings: z.array(z.object({ findingId: z.string(), scannerId: z.string(), fingerprint: z.string(), title: z.string() })),
-  notObservedFindings: z.array(z.object({ findingId: z.string(), scannerId: z.string(), fingerprint: z.string(), title: z.string() })),
+  newFindings: z.array(comparisonFinding),
+  unchangedFindings: z.array(comparisonFinding.extend({ previousFindingId: z.string(), previousPackageVersion: z.string().nullable(), matchType: z.enum(['fingerprint', 'dependency']) })),
+  notObservedFindings: z.array(comparisonFinding),
 });
+export const comparisonScanOptionsSchema = z.array(z.object({
+  id: z.uuid(), createdAt: z.string(), status: z.enum(['completed', 'failed', 'cancelled']),
+  branch: z.string().nullable(), revision: z.string().nullable(),
+}));
+export type ComparisonScanOption = z.infer<typeof comparisonScanOptionsSchema>[number];
 export const reportSummarySchema = z.object({
   scanId: z.string(), projectName: z.string(), status: z.string(), counts,
   comparison: comparison.nullable(), complete: z.boolean(),
   sourceType: z.enum(['local', 'github']), mode: z.string().default('static'), branch: z.string().nullable(), revision: z.string().nullable(),
   createdAt: z.string(), startedAt: z.string().nullable(), finishedAt: z.string().nullable(),
-  sourceError: z.string().nullable(),
+  sourceError: z.string().nullable(), labTargetUrl: z.string().nullable().optional(),
   scannerRuns: z.array(z.object({
     id: z.string(), scannerId: z.string(), version: z.string().nullable(), status: z.string(), findingCount: z.number().nullable(),
     startedAt: z.string().nullable(), finishedAt: z.string().nullable(), safeError: z.string().nullable(),

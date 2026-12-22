@@ -1,7 +1,7 @@
 import { sqliteTable, text, integer, real, index, uniqueIndex, check } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
 import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core';
-import type { Workflow, AssetCriticality, AiAssessment, AiProviderId, AiTool, SecurityPolicyConfig, GateResult, CiResult } from '@appsec/shared';
+import type { Workflow, AssetCriticality, AiAssessment, AiProviderId, AiTool, SecurityPolicyConfig, GateResult, CiResult, ZapObservation } from '@appsec/shared';
 
 export const projects = sqliteTable('projects', {
   id: text('id').primaryKey(),
@@ -25,6 +25,7 @@ export const scans = sqliteTable('scans', {
   sourceRevision: text('source_revision'),
   sourceBranch: text('source_branch'),
   sourceError: text('source_error'),
+  labTargetUrl: text('lab_target_url'),
   createdAt: text('created_at').notNull(),
   startedAt: text('started_at'),
   finishedAt: text('finished_at'),
@@ -65,6 +66,7 @@ export const findings = sqliteTable('findings', {
   packageVersion: text('package_version'),
   identifiers: text('identifiers', { mode: 'json' }).$type<string[]>().notNull(),
   redactedEvidence: text('redacted_evidence'),
+  zapObservation: text('zap_observation', { mode: 'json' }).$type<ZapObservation>(),
   confidence: text('confidence'),
   reviewStatus: text('review_status', { enum: ['unreviewed', 'confirmed', 'false_positive'] }).notNull().default('unreviewed'),
 }, (table) => [

@@ -3,6 +3,7 @@ import type { AppDatabase } from '../../db/client.js';
 import { findings, scans, scannerRuns } from '../../db/schema/index.js';
 import { InputError } from '../projects/source.js';
 import type { AiAssessment, AiTool } from '@appsec/shared';
+import { findingZapDetails } from '../lab/zap-details.js';
 
 export function redactText(text: string, credentials: (string | undefined)[] = []) {
   let result = text;
@@ -37,15 +38,17 @@ export function findingContext(database: AppDatabase, scanId: string, findingId:
   if (!row) throw new InputError('NOT_FOUND', 'Finding is not part of this scan', 404);
   if (row.run.status !== 'completed' || ['running', 'queued'].includes(row.scan.status)) throw new InputError('AI_SCAN_STATE', 'Select a saved finding from a finished scan', 409);
   const f = row.finding;
+  const zap = findingZapDetails(f, row.run.scannerId, row.scan.labTargetUrl);
   return {
-    scanner: safeIdentifier(row.run.scannerId, /^(npm-audit|semgrep|gitleaks|osv-scanner|trivy-config)$/, credentials),
-    category: safeIdentifier(f.category, /^(sca|sast|secret|iac)$/, credentials),
+    scanner: safeIdentifier(row.run.scannerId, /^(npm-audit|semgrep|gitleaks|osv-scanner|trivy-config|zap-passive|zap-crawl|zap-active)$/, credentials),
+    category: safeIdentifier(f.category, /^(sca|sast|secret|iac|dast)$/, credentials),
     severity: f.severity,
     ruleId: safeIdentifier(f.ruleId, /^[A-Za-z0-9._:@/-]+$/, credentials),
     packageName: f.category === 'sca' ? safeIdentifier(f.packageName, /^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/, credentials) : null,
     packageVersion: f.category === 'sca' ? safeIdentifier(f.packageVersion, /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/, credentials) : null,
     identifiers: f.identifiers.filter(value => safeIdentifier(value, /^(?:CVE-\d{4}-\d{4,}|CWE-\d{1,8}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})$/, credentials) !== null).slice(0, 20),
     scanStatus: row.scan.status,
+    ...(zap ? { zap: { title: zap.title, description: zap.description, impact: zap.impact, remediation: zap.remediation, alertRefs: zap.alertRefs, evidenceHeaders: zap.evidenceHeaders, evidencePresent: zap.evidencePresent, documentationUrl: zap.documentationUrl, targetKind: row.scan.labTargetUrl ? 'deployed HTTPS website' : 'isolated web test' } } : {}),
     evidence: 'Scanner-reported metadata only; no source or secret values are included.',
   };
 }

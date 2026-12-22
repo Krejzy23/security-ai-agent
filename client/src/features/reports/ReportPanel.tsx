@@ -5,13 +5,15 @@ import {
   HorizontalBars,
   severityBreakdown,
 } from "../../components/charts";
-import type { ReportSummary } from "@appsec/shared";
+import type { ReportSummary, ComparisonScanOption } from "@appsec/shared";
+import { ScanComparison } from "./ScanComparison";
 import { ScanGatePanel } from "../security-policies/SecurityPolicies";
-import { reportApi } from "../../lib/audit";
+import { reportApi, type Finding } from "../../lib/audit";
 import {
   Badge,
   EmptyState,
   ErrorNotice,
+  field,
   formatDate,
   Loading,
   Panel,
@@ -24,13 +26,19 @@ type OpenFinding = (scanId: string, findingId: string) => void;
 export function ReportPanel({
   scanId,
   revision,
+  baselineScanId,
+  onCompareScans,
   onOpenFinding,
   onPolicies,
+  findings = [],
 }: {
   scanId: string;
   revision: number;
+  baselineScanId?: string;
+  onCompareScans: (scanId: string, baselineScanId?: string) => void;
   onOpenFinding?: OpenFinding;
   onPolicies?: (projectId: string) => void;
+  findings?: Finding[];
 }) {
   const [summary, setSummary] = useState<ReportSummary | null>(null);
   const [error, setError] = useState("");
@@ -40,7 +48,7 @@ export function ReportPanel({
     setSummary(null);
     setError("");
     reportApi
-      .summary(scanId)
+      .summary(scanId, baselineScanId)
       .then((value) => {
         if (!disposed) setSummary(value);
       })
@@ -53,12 +61,12 @@ export function ReportPanel({
     return () => {
       disposed = true;
     };
-  }, [scanId, revision]);
+  }, [scanId, baselineScanId, revision]);
   function download(format: "json" | "markdown") {
     setBusy(true);
     setError("");
     void reportApi
-      .download(scanId, format)
+      .download(scanId, format, baselineScanId)
       .catch((reason) =>
         setError(reason instanceof Error ? reason.message : "Export failed"),
       )
@@ -114,6 +122,11 @@ export function ReportPanel({
               </span>
             </div>
             <ErrorNotice message={summary.sourceError ?? undefined} />
+            {summary.labTargetUrl && (
+              <p className="rounded-lg border border-sky-800 p-3 break-all text-sm text-sky-200">
+                Remote passive HTTPS test · {summary.labTargetUrl}
+              </p>
+            )}
             {summary.mode === "mobsf-dynamic" && (
               <p className="rounded-lg border border-sky-800 p-3 text-sm text-sky-200">
                 Runtime execution and data collection are recorded in scanner
@@ -184,9 +197,10 @@ export function ReportPanel({
             <div className="border-t border-slate-700 pt-4 text-xs text-slate-400">
               <p>
                 Source:{" "}
-                {summary.sourceType === "github"
-                  ? summary.branch
-                  : "Local working tree"}
+                {summary.labTargetUrl ??
+                  (summary.sourceType === "github"
+                    ? summary.branch
+                    : "Local working tree")}
               </p>
               {summary.revision && (
                 <p className="mt-1 break-all font-mono">
@@ -196,6 +210,86 @@ export function ReportPanel({
             </div>
           </div>
         )}
+      </Panel>
+      {findings.some((finding) => finding.zap) && (
+        <Panel
+          title="ZAP findings"
+          description="Review each observed web security issue and open its remediation guidance."
+        >
+          <div className="app-table-wrap max-h-[34rem] overflow-auto">
+            <table className="app-table text-sm">
+              <thead>
+                <tr>
+                  <th>Severity</th>
+                  <th>Finding</th>
+                  <th>Web endpoint</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody>
+                {findings
+                  .filter((finding) => finding.zap)
+                  .map((finding) => (
+                    <tr key={finding.id}>
+                      <td>
+                        <Badge value={finding.severity} />
+                      </td>
+                      <td>
+                        <p className="font-medium">{finding.title}</p>
+                        <p className="mt-1 text-xs text-slate-400">
+                          {finding.ruleId}
+                        </p>
+                      </td>
+                      <td className="break-all text-xs text-slate-300">
+                        {finding.zap?.targetUrl ?? "Not recorded"}
+                      </td>
+                      <td>
+                        {onOpenFinding && (
+                          <button
+                            className={secondary}
+                            onClick={() => onOpenFinding(scanId, finding.id)}
+                          >
+                            Details <ArrowRight size={14} />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
+      )}
+      <Panel
+        title="Scan comparison"
+        description="Choose two finished static scans from the same project."
+      >
+        <ComparisonScanPicker
+          scanId={scanId}
+          baselineScanId={baselineScanId}
+          revision={revision}
+          onCompareScans={onCompareScans}
+        />
+        <div className="mt-4">
+          {comparison && summary ? (
+            <ScanComparison
+              key={`${scanId}:${comparison.previousScanId}`}
+              comparison={comparison}
+              scanId={scanId}
+              createdAt={summary.createdAt}
+              onOpenFinding={onOpenFinding}
+            />
+          ) : summary ? (
+            <EmptyState
+              title="No earlier scan selected"
+              description="Choose an earlier finished static scan or run another audit on this project."
+            />
+          ) : !error ? (
+            <Loading label="Preparing comparison…" />
+          ) : (
+            <ErrorNotice message={error} />
+          )}
+        </div>
       </Panel>
       {summary && (
         <ScanGatePanel
@@ -258,60 +352,6 @@ export function ReportPanel({
             )}
           </Panel>
           <Panel
-            title="Previous scan comparison"
-            description="Matching scanner versions and adapter scopes on the same asset and branch."
-          >
-            {comparison ? (
-              <>
-                <p className="mb-3 text-xs text-slate-400">
-                  Previous scan · {formatDate(comparison.previousCreatedAt)}
-                </p>
-                <div className="grid grid-cols-3 gap-3">
-                  {[
-                    ["New", comparison.newCount],
-                    ["Unchanged", comparison.unchangedCount],
-                    ["Not observed", comparison.notObservedCount],
-                  ].map(([label, count]) => (
-                    <div key={label} className="app-stat">
-                      <p className="text-xs text-slate-400">{label}</p>
-                      <p className="mt-2 text-2xl font-semibold">{count}</p>
-                    </div>
-                  ))}
-                </div>
-                <p className="mt-4 text-xs text-slate-400">
-                  Comparable:{" "}
-                  {comparison.comparableScanners
-                    .map((id) => scannerNames[id] ?? id)
-                    .join(", ") || "None"}
-                  . Excluded:{" "}
-                  {comparison.excludedScanners
-                    .map((id) => scannerNames[id] ?? id)
-                    .join(", ") || "None"}
-                  .
-                </p>
-                <div className="mt-4 space-y-3">
-                  <ChangeList
-                    title="New findings"
-                    items={comparison.newFindings}
-                    scanId={scanId}
-                    onOpen={onOpenFinding}
-                  />
-                  <ChangeList
-                    title="Findings no longer observed"
-                    items={comparison.notObservedFindings}
-                    scanId={comparison.previousScanId}
-                    onOpen={onOpenFinding}
-                  />
-                </div>
-              </>
-            ) : (
-              <EmptyState
-                title="No previous comparable scan"
-                description="Run another audit on this asset and branch to compare saved findings."
-              />
-            )}
-          </Panel>
-          <Panel
             title="AI assessment activity"
             description="Advisory records and measured usage for this audit."
           >
@@ -363,6 +403,124 @@ export function ReportPanel({
           </Panel>
         </>
       )}
+    </div>
+  );
+}
+
+function ComparisonScanPicker({
+  scanId,
+  baselineScanId,
+  revision,
+  onCompareScans,
+}: {
+  scanId: string;
+  baselineScanId?: string;
+  revision: number;
+  onCompareScans: (scanId: string, baselineScanId?: string) => void;
+}) {
+  const [options, setOptions] = useState<ComparisonScanOption[]>([]);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError("");
+    void reportApi
+      .comparisonOptions(scanId)
+      .then((value) => {
+        if (active) setOptions(value);
+      })
+      .catch((reason) => {
+        if (active)
+          setError(
+            reason instanceof Error
+              ? reason.message
+              : "Scan history unavailable",
+          );
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [scanId, revision]);
+  const currentIndex = options.findIndex((item) => item.id === scanId);
+  const baselineOptions =
+    currentIndex < 0 ? [] : options.slice(currentIndex + 1);
+  const label = (item: ComparisonScanOption) =>
+    `${formatDate(item.createdAt)} · ${item.status} · ${
+      item.branch ?? "Local working tree"
+    }${item.revision ? ` · ${item.revision.slice(0, 10)}` : ""}`;
+  return (
+    <div className="space-y-3">
+      <ErrorNotice message={error} />
+      <div className="grid gap-3 md:grid-cols-2">
+        <label className="grid gap-1 text-sm">
+          Baseline scan
+          <select
+            className={field}
+            disabled={loading || !!error || currentIndex < 0}
+            value={baselineScanId ?? ""}
+            onChange={(event) =>
+              onCompareScans(scanId, event.target.value || undefined)
+            }
+          >
+            <option value="">Automatic – previous scan on same branch</option>
+            {baselineScanId &&
+              !baselineOptions.some((item) => item.id === baselineScanId) && (
+                <option value={baselineScanId}>
+                  Unavailable baseline – select another
+                </option>
+              )}
+            {baselineOptions.map((item) => (
+              <option key={item.id} value={item.id}>
+                {label(item)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="grid gap-1 text-sm">
+          Current scan
+          <select
+            className={field}
+            disabled={loading || !!error || options.length === 0}
+            value={scanId}
+            onChange={(event) => {
+              const nextId = event.target.value;
+              const nextIndex = options.findIndex((item) => item.id === nextId);
+              const baselineIndex = options.findIndex(
+                (item) => item.id === baselineScanId,
+              );
+              onCompareScans(
+                nextId,
+                baselineIndex > nextIndex ? baselineScanId : undefined,
+              );
+            }}
+          >
+            {currentIndex < 0 && (
+              <option value={scanId}>
+                Selected report (not a static comparison)
+              </option>
+            )}
+            {options.map((item) => (
+              <option key={item.id} value={item.id}>
+                {label(item)}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {loading && <Loading label="Loading scans for this project…" />}
+      {!loading &&
+        !error &&
+        currentIndex >= 0 &&
+        baselineOptions.length === 0 && (
+          <p className="text-xs text-slate-400">
+            This is the earliest saved static scan. Choose a newer scan to
+            compare.
+          </p>
+        )}
     </div>
   );
 }
@@ -424,55 +582,5 @@ export function CoverageMetrics({
         affectedPackages === undefined &&
         !summary.exceptions && <span>—</span>}
     </>
-  );
-}
-
-function ChangeList({
-  title,
-  items,
-  scanId,
-  onOpen,
-}: {
-  title: string;
-  items: NonNullable<ReportSummary["comparison"]>["newFindings"];
-  scanId: string;
-  onOpen?: OpenFinding;
-}) {
-  return (
-    <details className="rounded-lg border border-slate-700 p-3">
-      <summary className="cursor-pointer text-sm font-medium">
-        {title} ({items.length})
-      </summary>
-      {items.length > 0 ? (
-        <ul className="mt-3 max-h-80 divide-y divide-slate-700 overflow-y-auto">
-          {items.map((item) => (
-            <li
-              key={item.findingId}
-              className="flex items-center justify-between gap-3 py-2 text-sm"
-            >
-              <div className="min-w-0">
-                <span className="break-words">{item.title}</span>
-                <p className="text-xs text-slate-400">
-                  {scannerNames[item.scannerId] ?? item.scannerId}
-                </p>
-              </div>
-              {onOpen && (
-                <button
-                  className="text-teal-300"
-                  aria-label={`Open ${item.title}`}
-                  onClick={() => onOpen(scanId, item.findingId)}
-                >
-                  <ArrowRight size={16} />
-                </button>
-              )}
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="mt-3 text-xs text-slate-400">
-          No findings in this group.
-        </p>
-      )}
-    </details>
   );
 }

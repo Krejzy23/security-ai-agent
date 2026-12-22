@@ -6,18 +6,19 @@ export const pagePaths = {
   configurations: '/configurations', settings: '/settings',
 } as const;
 export type Page = keyof typeof pagePaths;
-export type Route = { page: Page; scanId?: string; projectId?: string; findingId?: string; scanner?: string; branch?: string };
+export type Route = { page: Page; scanId?: string; projectId?: string; findingId?: string; baselineScanId?: string; scanner?: string; branch?: string };
 export type RouteParams = Omit<Route, 'page'>;
 
 export function parseRoute(hash: string): Route {
   const [path = '/', query = ''] = hash.replace(/^#/, '').split('?', 2);
   const page = (Object.keys(pagePaths) as Page[]).find(key => pagePaths[key] === path) ?? 'dashboard';
   const params = new URLSearchParams(query);
-  return { page, scanId: params.get('scan') ?? undefined, projectId: params.get('project') ?? undefined, findingId: params.get('finding') ?? undefined, ...(params.has('scanner') ? { scanner: params.get('scanner')! } : {}), ...(params.has('branch') ? { branch: params.get('branch')! } : {}) };
+  return { page, scanId: params.get('scan') ?? undefined, projectId: params.get('project') ?? undefined, findingId: params.get('finding') ?? undefined, ...(params.has('baseline') ? { baselineScanId: params.get('baseline')! } : {}), ...(params.has('scanner') ? { scanner: params.get('scanner')! } : {}), ...(params.has('branch') ? { branch: params.get('branch')! } : {}) };
 }
 export function routeHref(page: Page, params: RouteParams = {}) {
   const query = new URLSearchParams();
   if (params.scanId) query.set('scan', params.scanId);
+  if (params.baselineScanId) query.set('baseline', params.baselineScanId);
   if (params.projectId) query.set('project', params.projectId);
   if (params.scanner) query.set('scanner', params.scanner);
   if (params.branch) query.set('branch', params.branch);

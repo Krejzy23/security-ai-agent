@@ -31,6 +31,7 @@ import {
   severityCounts,
   StackedChart,
 } from "../../components/charts";
+import { ProjectSecurityTrend } from "./ProjectSecurityTrend";
 import { HistoryTable } from "../scans/ScanViews";
 import { isOverdue } from "../vulnerabilities/AdvancedWorkflow";
 import { useInventory } from "../vulnerabilities/VulnerabilityViews";
@@ -307,6 +308,15 @@ export function Dashboard({
           )}
         </Panel>
       </div>
+      <ProjectSecurityTrend
+        projects={projects}
+        revision={revision}
+        initialProjectId={detail?.projectId}
+        scanRevision={scans
+          .map((scan) => `${scan.id}:${scan.status}`)
+          .join(",")}
+        onOpenScan={(scanId) => navigate("reports", { scanId })}
+      />
       <Panel
         title="Recent scans"
         description="Latest audit activity and outcomes."

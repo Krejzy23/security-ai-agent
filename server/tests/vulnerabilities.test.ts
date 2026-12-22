@@ -10,7 +10,7 @@ import { projects, scans, scannerRuns, findings } from '../src/db/schema/index.j
 import { parseConfig } from '../src/config/index.js';
 import { VulnerabilityService } from '../src/modules/vulnerabilities/service.js';
 import { ScanService } from '../src/modules/scans/service.js';
-import { vulnerabilityInventorySchema, vulnerabilityDetailSchema, bulkWorkflowSchema, workflowInputSchema, startScanSchema } from '@appsec/shared';
+import { vulnerabilityInventorySchema, vulnerabilityDetailSchema, bulkWorkflowSchema, workflowInputSchema, startScanSchema, comparisonResolutionSchema, comparisonResolveInputSchema } from '@appsec/shared';
 
 const config = parseConfig({ OPENAI_API_KEY: 'synthetic-server-key' });
 let db: AppDatabase;
@@ -104,6 +104,81 @@ describe('vulnerability lifecycle and CVE coverage', () => {
     expect(service.detail(second!.id).historyTotal).toBe(1);
     expect(bulkWorkflowSchema.safeParse({ targets: [targets[0], targets[0]], patch: { status: 'open' } }).success).toBe(false);
   });
+  it('bulk resolves 125 absent findings from a comparable retest and retains workflow data, evidence and audit history', () => {
+    const baseline = scan();
+    const runId = db.db.select({ id: scannerRuns.id }).from(scannerRuns).where(eq(scannerRuns.scanId, baseline)).get()!.id;
+    db.db.insert(findings).values(Array.from({ length: 124 }, (_, index) => ({ id: randomUUID(), scannerRunId: runId, fingerprint: `other-${index}`, ruleId: 'fixture', category: 'sca', severity: 'high' as const, title: 'Fixture', description: 'fixture', identifiers: [], redactedEvidence: '[REDACTED]' }))).run();
+    const first = service.inventory().findings[0]!;
+    service.update(first.id, { status: 'in_progress', priority: 'high', assignee: 'Team', note: 'Retain note', dueDate: '2026-02-01' });
+    const current = scan({ observed: false });
+    const preview = comparisonResolutionSchema.parse(service.comparisonResolution(current));
+    expect(preview.previousScanId).toBe(baseline);
+    expect(preview.entries).toHaveLength(125);
+    expect(preview.entries.every(entry => entry.eligible)).toBe(true);
+    const input = comparisonResolveInputSchema.parse({ previousScanId: baseline, targets: preview.entries.map(entry => ({ findingId: entry.findingId, expectedUpdatedAt: entry.updatedAt })) });
+    expect(Buffer.byteLength(JSON.stringify(input))).toBeLessThan(16 * 1024);
+    const result = service.resolveComparison(current, input);
+    expect(result.entries.every(entry => entry.status === 'resolved' && !entry.eligible && entry.reason === 'already_resolved')).toBe(true);
+    const inventory = service.inventory();
+    expect(inventory.findings).toHaveLength(125);
+    expect(inventory.findings.every(item => item.workflow.status === 'resolved' && item.observation === 'not_observed')).toBe(true);
+    expect(inventory.findings.find(item => item.id === first.id)?.workflow).toMatchObject({ priority: 'high', assignee: 'Team', note: 'Retain note', dueDate: '2026-02-01' });
+    expect(service.detail(first.id).history[0]).toMatchObject({ previous: { status: 'in_progress' }, current: { status: 'resolved' }, reason: expect.stringContaining(current) });
+    expect(db.db.select().from(findings).all()).toHaveLength(125);
+    expect(() => service.resolveComparison(current, input)).toThrow('no longer eligible');
+  });
+  it('rejects stale workflow revisions atomically, unrelated findings and older retests', () => {
+    const baseline = scan();
+    const runId = db.db.select({ id: scannerRuns.id }).from(scannerRuns).where(eq(scannerRuns.scanId, baseline)).get()!.id;
+    db.db.insert(findings).values({ id: randomUUID(), scannerRunId: runId, fingerprint: 'second', ruleId: 'fixture', category: 'sca', severity: 'medium', title: 'Second fixture', description: 'fixture', identifiers: [] }).run();
+    const current = scan({ observed: false });
+    const preview = service.comparisonResolution(current);
+    const targets = preview.entries.map(entry => ({ findingId: entry.findingId, expectedUpdatedAt: entry.updatedAt }));
+    const changedId = preview.entries[1]!.vulnerabilityId!;
+    service.update(changedId, { status: 'in_progress', priority: 'normal', assignee: '', note: '' });
+    expect(() => service.resolveComparison(current, { previousScanId: baseline, targets })).toThrow('Refresh');
+    expect(service.inventory().findings.every(row => row.workflow.status !== 'resolved')).toBe(true);
+    const fresh = service.comparisonResolution(current);
+    expect(() => service.resolveComparison(current, { previousScanId: randomUUID(), targets: [targets[0]!] })).toThrow('Refresh');
+    expect(() => service.resolveComparison(current, { previousScanId: baseline, targets: [targets[0]!, { findingId: randomUUID(), expectedUpdatedAt: null }] })).toThrow('no longer eligible');
+    expect(service.inventory().findings.every(row => row.workflow.status !== 'resolved')).toBe(true);
+    scan();
+    expect(service.comparisonResolution(current).entries.every(entry => !entry.eligible && entry.reason === 'newer_retest')).toBe(true);
+    expect(() => service.resolveComparison(current, { previousScanId: baseline, targets: fresh.entries.map(entry => ({ findingId: entry.findingId, expectedUpdatedAt: entry.updatedAt })) })).toThrow('no longer eligible');
+  });
+  it('resolves against an explicitly selected non-adjacent same-branch baseline and blocks cross-branch resolution', () => {
+    const first = scan({ branch: 'main' });
+    scan({ branch: 'main', observed: false });
+    const differentBranch = scan({ branch: 'feature' });
+    const latest = scan({ branch: 'main', observed: false });
+    expect(service.comparisonResolution(latest).entries).toHaveLength(0);
+    const selected = service.comparisonResolution(latest, first);
+    expect(selected.previousScanId).toBe(first);
+    expect(selected.entries).toHaveLength(1);
+    expect(selected.entries[0]!.eligible).toBe(true);
+    expect(() => service.comparisonResolution(latest, differentBranch)).toThrow('same branch');
+    expect(() => service.resolveComparison(latest, { previousScanId: differentBranch, targets: [{ findingId: selected.entries[0]!.findingId, expectedUpdatedAt: null }] })).toThrow('same branch');
+    service.resolveComparison(latest, { previousScanId: first, targets: selected.entries.map(row => ({ findingId: row.findingId, expectedUpdatedAt: row.updatedAt })) });
+    expect(service.inventory().findings.find(row => row.branch === 'main')?.workflow.status).toBe('resolved');
+    expect(service.inventory().findings.find(row => row.branch === 'feature')?.workflow.status).toBe('open');
+  });
+  it('excludes retained npm advisories with updated versions and refuses ambiguous remaining dependency rules', () => {
+    const before = scan({ scanner: 'npm-audit', version: '10.9.8', observed: false });
+    const after = scan({ scanner: 'npm-audit', version: '10.9.8', observed: false });
+    const add = (scanId: string, fingerprint: string, ruleId: string, version: string) => {
+      const runId = db.db.select({ id: scannerRuns.id }).from(scannerRuns).where(eq(scannerRuns.scanId, scanId)).get()!.id;
+      db.db.insert(findings).values({ id: randomUUID(), scannerRunId: runId, fingerprint, ruleId, category: 'sca', severity: 'high', title: 'Fixture', description: 'fixture', packageName: 'fixture', packageVersion: version, relativePath: 'node_modules/fixture', identifiers: [] }).run();
+    };
+    add(before, 'retained-old', 'npm:1001', '1.0.0'); add(after, 'retained-new', 'npm:1001', '1.1.0');
+    add(before, 'ambiguous-old1', 'npm:1002', '1.0.0'); add(before, 'ambiguous-old2', 'npm:1002', '1.0.1'); add(after, 'ambiguous-new', 'npm:1002', '1.1.0');
+    add(before, 'removed', 'npm:1003', '1.0.0');
+    const preview = service.comparisonResolution(after);
+    expect(preview.entries).toHaveLength(3);
+    expect(preview.entries.filter(entry => entry.reason === 'still_reported')).toHaveLength(2);
+    expect(preview.entries.filter(entry => entry.eligible)).toHaveLength(1);
+    const blocked = preview.entries.find(entry => entry.reason === 'still_reported')!;
+    expect(() => service.resolveComparison(after, { previousScanId: before, targets: [{ findingId: blocked.findingId, expectedUpdatedAt: null }] })).toThrow('no longer eligible');
+  });
   it('tracks comparable retests and recurrence independently of human closure', () => {
     const initial = scan();
     const item = service.inventory().findings[0]!;
@@ -163,6 +238,18 @@ describe('vulnerability lifecycle and CVE coverage', () => {
       expect((await call(`/api/vulnerabilities/${id}/detail`, 'GET', auth)).status).toBe(200);
       const result = await call('/api/vulnerabilities', 'GET', auth);
       expect(vulnerabilityInventorySchema.parse(JSON.parse(result.text).data).findings[0]?.workflow.status).toBe('resolved');
+      const baseline = scan({ branch: 'retest' });
+      const current = scan({ branch: 'retest', observed: false });
+      const resolutionPath = `/api/scans/${current}/report/resolution`;
+      expect((await call(resolutionPath)).status).toBe(401);
+      const preview = comparisonResolutionSchema.parse(JSON.parse((await call(resolutionPath, 'GET', auth)).text).data);
+      const resolutionInput = { previousScanId: baseline, targets: preview.entries.map(entry => ({ findingId: entry.findingId, expectedUpdatedAt: entry.updatedAt })) };
+      expect((await call(resolutionPath, 'POST', auth, resolutionInput)).status).toBe(403);
+      expect((await call(resolutionPath, 'POST', { ...auth, Origin: 'https://foreign.invalid' }, resolutionInput)).status).toBe(403);
+      expect((await call(resolutionPath, 'POST', trusted, { ...resolutionInput, targets: [] })).status).toBe(400);
+      expect((await call(resolutionPath, 'POST', trusted, resolutionInput)).status).toBe(200);
+      expect(service.inventory().findings.find(item => item.branch === 'retest')?.workflow.status).toBe('resolved');
+
     } finally { if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); }
   });
   it('rejects invalid updates, unknown identities and dependency scans without consent', () => {

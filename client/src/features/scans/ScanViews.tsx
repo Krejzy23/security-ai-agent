@@ -272,7 +272,7 @@ export function HistoryTable({
       (status === "all" || scan.status === status) &&
       `${
         projects.find((project) => project.id === scan.projectId)?.name ?? ""
-      } ${scan.sourceBranch ?? ""} ${scan.sourceRevision ?? ""}`
+      } ${scan.sourceBranch ?? ""} ${scan.sourceRevision ?? ""} ${scan.labTargetUrl ?? ""}`
         .toLowerCase()
         .includes(query.toLowerCase()),
   );
@@ -347,7 +347,7 @@ export function HistoryTable({
                   </td>
                   {!compact && (
                     <td className="text-xs text-slate-400">
-                      {scan.sourceBranch ?? "Local working tree"}
+                      {scan.labTargetUrl ?? scan.sourceBranch ?? "Local working tree"}
                       {scan.sourceRevision && (
                         <p className="mt-1 font-mono">
                           {scan.sourceRevision.slice(0, 10)}
@@ -409,6 +409,8 @@ export function ScanOverview({
   onVulnerabilities,
   onOpenFinding,
   onPolicies,
+  baselineScanId,
+  onCompareScans,
 }: {
   detail: ScanDetail | null;
   projects: Project[];
@@ -419,6 +421,8 @@ export function ScanOverview({
   onDelete: (id: string) => Promise<void>;
   onVulnerabilities: () => void;
   onPolicies?: (projectId: string) => void;
+  baselineScanId?: string;
+  onCompareScans: (scanId: string, baselineScanId?: string) => void;
   onOpenFinding: (scanId: string, findingId: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -467,7 +471,7 @@ export function ScanOverview({
             <p className="app-kicker">Source</p>
             <p className="mt-2 flex items-center gap-2 break-all text-sm">
               <GitBranch size={15} className="shrink-0 text-slate-500" />
-              {detail.sourceBranch ?? "Local working tree"}
+              {detail.labTargetUrl ?? detail.sourceBranch ?? "Local working tree"}
             </p>
             {detail.sourceRevision && (
               <p className="mt-1 break-all font-mono text-xs text-slate-400">
@@ -590,9 +594,12 @@ export function ScanOverview({
       {!running && resultsLoaded && (
         <>
           <ReportPanel
+            findings={findings}
             key={detail.id}
             scanId={detail.id}
             revision={revision}
+            baselineScanId={baselineScanId}
+            onCompareScans={onCompareScans}
             onOpenFinding={onOpenFinding}
             onPolicies={onPolicies}
           />

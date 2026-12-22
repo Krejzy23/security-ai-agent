@@ -42,9 +42,20 @@ function ActionCard({
       <p className="text-xs text-slate-400">
         {action.provider} · {action.model}{" "}
         {action.tool ? `· approved tool: ${action.tool}` : ""}
-        {action.memoryEntryIds.length ? ` · ${action.memoryEntryIds.length} reviewed memory entries` : ""}
+        {action.memoryEntryIds.length
+          ? ` · ${action.memoryEntryIds.length} reviewed memory entries`
+          : ""}
       </p>
-      {action.memoryEntryIds.length > 0 && <details className="text-xs text-slate-400"><summary>Local memory provenance</summary>{action.memoryEntryIds.map(id => <p key={id} className="break-all">{id}</p>)}</details>}
+      {action.memoryEntryIds.length > 0 && (
+        <details className="text-xs text-slate-400">
+          <summary>Local memory provenance</summary>
+          {action.memoryEntryIds.map((id) => (
+            <p key={id} className="break-all">
+              {id}
+            </p>
+          ))}
+        </details>
+      )}
       <details className="text-xs text-slate-300">
         <summary className="cursor-pointer">
           Review metadata sent to the model
@@ -122,19 +133,19 @@ function ActionCard({
           </p>
           <div>
             <h4 className="font-medium">Explanation</h4>
-            <p className="whitespace-pre-wrap break-words text-slate-300">
+            <p className="whitespace-pre-wrap break-word text-slate-300">
               {action.result.explanation}
             </p>
           </div>
           <div>
             <h4 className="font-medium">Suggested remediation</h4>
-            <p className="whitespace-pre-wrap break-words text-slate-300">
+            <p className="whitespace-pre-wrap break-word text-slate-300">
               {action.result.remediation}
             </p>
           </div>
           <div>
             <h4 className="font-medium">Limitations</h4>
-            <p className="whitespace-pre-wrap break-words text-slate-400">
+            <p className="whitespace-pre-wrap break-word text-slate-400">
               {action.result.limitations}
             </p>
           </div>
@@ -161,7 +172,7 @@ function ActionCard({
               </button>
             </div>
           )}
-          <AiFeedbackForm action={action} onSaved={onFeedback}/>
+          <AiFeedbackForm action={action} onSaved={onFeedback} />
         </div>
       )}
     </article>
@@ -204,7 +215,7 @@ export function AiPanel({
         setProvider((current) =>
           config.providers.some((item) => item.id === current && item.available)
             ? current
-            : (config.providers.find((item) => item.available)?.id ?? current),
+            : config.providers.find((item) => item.available)?.id ?? current,
         );
       } catch (reason) {
         if (!disposed)
@@ -241,7 +252,7 @@ export function AiPanel({
   }
   const selectedFinding = findings.some((finding) => finding.id === findingId)
     ? findingId
-    : (findings[0]?.id ?? "");
+    : findings[0]?.id ?? "";
   const available = settings?.providers.filter((item) => item.available) ?? [];
   const total = (rows: Usage["scan"] = []) =>
     rows.reduce(
@@ -307,26 +318,42 @@ export function AiPanel({
           ))}
         </div>
       )}
-      {settings && settings.providers.some(item => item.model && !item.available) && (
-        <div className="flex flex-wrap items-center gap-3 rounded border border-slate-700 p-3 text-sm text-slate-400">
-          {settings.providers.filter(item => item.model && !item.available).map(item => (
-            <p key={item.id}>{item.id} · {item.model}: {item.reason ?? 'Unavailable'}</p>
-          ))}
-          <button type="button" className={secondary} onClick={() => setRefresh(value => value + 1)}>Check availability</button>
-        </div>
-      )}
-      {settings && available.length === 0 && settings.providers.every(item => !item.model) && (
-        <p className="text-sm text-slate-400">
-          Configure OpenAI or local Ollama on the server to enable assessments.
-        </p>
-      )}
+      {settings &&
+        settings.providers.some((item) => item.model && !item.available) && (
+          <div className="flex flex-wrap items-center gap-3 rounded border border-slate-700 p-3 text-sm text-slate-400">
+            {settings.providers
+              .filter((item) => item.model && !item.available)
+              .map((item) => (
+                <p key={item.id}>
+                  {item.id} · {item.model}: {item.reason ?? "Unavailable"}
+                </p>
+              ))}
+            <button
+              type="button"
+              className={secondary}
+              onClick={() => setRefresh((value) => value + 1)}
+            >
+              Check availability
+            </button>
+          </div>
+        )}
+      {settings &&
+        available.length === 0 &&
+        settings.providers.every((item) => !item.model) && (
+          <p className="text-sm text-slate-400">
+            Configure OpenAI or local Ollama on the server to enable
+            assessments.
+          </p>
+        )}
       {available.length > 0 && findings.length > 0 && (
         <form
           className="grid gap-3 sm:grid-cols-[1fr_auto]"
           onSubmit={(event) => {
             event.preventDefault();
             if (selectedFinding)
-              perform(() => aiApi.draft(scanId, selectedFinding, provider, useMemory));
+              perform(() =>
+                aiApi.draft(scanId, selectedFinding, provider, useMemory),
+              );
           }}
         >
           <label className="text-sm">
@@ -361,12 +388,29 @@ export function AiPanel({
               ))}
             </select>
           </label>
-          <label className="flex items-start gap-2 text-sm sm:col-span-2"><input type="checkbox" checked={useMemory} onChange={event => setUseMemory(event.target.checked)}/> Include approved matching human memory in the next draft (structured labels only)</label>
+          <label className="flex items-start gap-2 text-sm sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={useMemory}
+              onChange={(event) => setUseMemory(event.target.checked)}
+            />{" "}
+            Include approved matching human memory in the next draft (structured
+            labels only)
+          </label>
+          {findings.find((finding) => finding.id === selectedFinding)?.zap && (
+            <p className="text-xs text-slate-400 sm:col-span-2">
+              The draft includes the ZAP rule, recorded scanner metadata and
+              static remediation guidance. Review the proposed configuration or
+              code changes against your application.
+            </p>
+          )}
           <button
             className={`${button} sm:col-span-2`}
             disabled={busy || running}
           >
-            Prepare assessment for review
+            {findings.find((finding) => finding.id === selectedFinding)?.zap
+              ? "Prepare AI fix proposal"
+              : "Prepare assessment for review"}
           </button>
         </form>
       )}
@@ -378,7 +422,7 @@ export function AiPanel({
           busy={busy || running}
           perform={perform}
           hasChild={actions.some((item) => item.parentId === action.id)}
-          onFeedback={() => setRefresh(value => value + 1)}
+          onFeedback={() => setRefresh((value) => value + 1)}
         />
       ))}
     </section>

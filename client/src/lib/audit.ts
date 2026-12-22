@@ -2,9 +2,9 @@ import { workflowExportSchema, ciHistorySchema, ciRecordSchema, type CiWorkflowI
 import { z } from 'zod';
 import { securityPolicySchema, policyHistorySchema, scanGateSchema, gateHistorySchema, gateEvaluationSchema, type SecurityPolicyInput } from '@appsec/shared';
 import { cveMonitorSchema, cveScheduleSchema, type CveScheduleInput } from '@appsec/shared';
-import { vulnerabilityInventorySchema, vulnerabilityDetailSchema, workflowSchema, bulkWorkflowResultSchema, assetRiskSchema, type WorkflowInput, type BulkWorkflowInput, type AssetCriticality } from '@appsec/shared';
-import { errorResponseSchema, projectSchema, scanSchema, scanDetailSchema, findingSchema, scannerIdSchema, aiActionSchema, aiSettingsSchema, aiUsageSchema, memoryEntrySchema, evaluationSchema, reportSummarySchema } from '@appsec/shared';
-import type { ScannerId, AiProviderId, AiTool } from '@appsec/shared';
+import { vulnerabilityInventorySchema, vulnerabilityDetailSchema, workflowSchema, bulkWorkflowResultSchema, assetRiskSchema, type WorkflowInput, type BulkWorkflowInput, type AssetCriticality, comparisonResolutionSchema, type ComparisonResolveInput } from '@appsec/shared';
+import { errorResponseSchema, projectSchema, scanSchema, scanDetailSchema, findingSchema, scannerIdSchema, aiActionSchema, aiSettingsSchema, aiUsageSchema, memoryEntrySchema, evaluationSchema, reportSummarySchema, comparisonScanOptionsSchema, projectTrendSchema } from '@appsec/shared';
+import type { ScannerId, AiProviderId, AiTool, RemoteZapInput } from '@appsec/shared';
 import type { findingReviewSchema, aiFeedbackSchema, projectNoteSchema, testObservationSchema } from '@appsec/shared';
 
 let token: Promise<string> | undefined;
@@ -39,7 +39,7 @@ export const auditApi = {
   registerGitHub: (name: string, repository: string, branch: string) => data('/projects', projectSchema, 'POST', { name, sourceType: 'github', repository, branch, authorized: true }),
   scans: () => data('/scans', z.array(scanSchema)),
   scan: (id: string) => data(`/scans/${id}`, scanDetailSchema),
-  start: (projectId: string, scanners: ScannerId[], networkConsent: boolean, githubConsent = false, branch?: string, labConsent = false, activeConsent = false) => data('/scans', z.object({ id: z.string() }), 'POST', { projectId, scanners, networkConsent, githubConsent, labConsent, activeConsent, ...(branch !== undefined ? { branch } : {}) }),
+  start: (projectId: string, scanners: ScannerId[], networkConsent: boolean, githubConsent = false, branch?: string, labConsent = false, activeConsent = false, remoteZap?: RemoteZapInput) => data('/scans', z.object({ id: z.string() }), 'POST', { projectId, scanners, networkConsent, githubConsent, labConsent, activeConsent, ...(remoteZap ? { remoteZap } : {}), ...(branch !== undefined ? { branch } : {}) }),
   findings: (id: string) => data(`/scans/${id}/findings`, z.array(findingSchema)),
   cancel: (id: string) => data(`/scans/${id}/cancel`, scanDetailSchema, 'POST', {}),
   remove: (id: string) => data(`/scans/${id}`, z.object({ id: z.string() }), 'DELETE'),
@@ -63,13 +63,17 @@ export const memoryApi = {
   revoke: (id: string) => data(`/memory/entries/${id}/revoke`, memoryEntrySchema, 'POST', {}),
 };
 export const reportApi = {
-  summary: (scanId: string) => data(`/scans/${scanId}/report`, reportSummarySchema),
-  download: async (scanId: string, format: 'json' | 'markdown') => {
-    const response = await request(`/scans/${scanId}/report/export?format=${format}`);
+  trend: (projectId: string) => data(`/projects/${projectId}/trend`, projectTrendSchema),
+  summary: (scanId: string, baselineScanId?: string) => data(`/scans/${scanId}/report${baselineScanId ? `?baseline=${encodeURIComponent(baselineScanId)}` : ''}`, reportSummarySchema),
+  comparisonOptions: (scanId: string) => data(`/scans/${scanId}/report/comparison-options`, comparisonScanOptionsSchema),
+  resolution: (scanId: string, baselineScanId?: string) => data(`/scans/${scanId}/report/resolution${baselineScanId ? `?baseline=${encodeURIComponent(baselineScanId)}` : ''}`, comparisonResolutionSchema),
+  resolve: (scanId: string, input: ComparisonResolveInput) => data(`/scans/${scanId}/report/resolution`, comparisonResolutionSchema, 'POST', input),
+  download: async (scanId: string, format: 'json' | 'markdown', baselineScanId?: string) => {
+    const response = await request(`/scans/${scanId}/report/export?format=${format}${baselineScanId ? `&baseline=${encodeURIComponent(baselineScanId)}` : ''}`);
     const url = URL.createObjectURL(await response.blob());
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = `appsec-scan-${scanId}.${format === 'json' ? 'json' : 'md'}`;
+    anchor.download = `appsec-scan-${scanId}${baselineScanId ? `-vs-${baselineScanId}` : ''}.${format === 'json' ? 'json' : 'md'}`;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();

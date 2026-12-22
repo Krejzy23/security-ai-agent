@@ -10,10 +10,13 @@ export function comparableRuns(before: Run, after: Run) {
   return hasCompleteChecks(before) && hasCompleteChecks(after) && before.version !== null && before.version === after.version &&
     (before.summary?.adapterRevision ?? 1) === (after.summary?.adapterRevision ?? 1);
 }
+export function earlierThan(scan: typeof scans.$inferSelect) {
+  return or(lt(scans.createdAt, scan.createdAt), and(eq(scans.createdAt, scan.createdAt), sql`scans.rowid < (select rowid from scans where id = ${scan.id})`));
+}
 export function previousTerminalScan(database: AppDatabase, scan: typeof scans.$inferSelect) {
   return database.db.select().from(scans).where(and(eq(scans.projectId, scan.projectId), eq(scans.mode, scan.mode),
     scan.sourceBranch === null ? isNull(scans.sourceBranch) : eq(scans.sourceBranch, scan.sourceBranch),
-    or(lt(scans.createdAt, scan.createdAt), and(eq(scans.createdAt, scan.createdAt), sql`scans.rowid < (select rowid from scans where id = ${scan.id})`)),
+    earlierThan(scan),
     inArray(scans.status, ['completed', 'failed', 'cancelled'])))
     .orderBy(desc(scans.createdAt), sql`scans.rowid desc`).limit(1).get();
 }

@@ -158,7 +158,7 @@ export function HorizontalBars({
       {slices.map((slice) => (
         <div key={slice.id ?? slice.label} className="space-y-1.5">
           <div className="flex justify-between gap-2 text-xs">
-            <span className="min-w-0 break-words text-slate-300">
+            <span className="min-w-0 break-word text-slate-300">
               {slice.label}
             </span>
             <strong>{slice.value.toLocaleString()}</strong>
