@@ -11,7 +11,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "node --import tsx src/db/migrate.ts"
+    "db:migrate": "node --import tsx src/db/migrate.ts",
+    "ai:evaluate": "node --import tsx src/modules/memory/evaluate-fixture.ts"
   },
   "dependencies": {
     "@appsec/shared": "0.1.0",

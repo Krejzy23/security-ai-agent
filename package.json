@@ -13,7 +13,8 @@
     "test": "npm run build -w @appsec/shared && npm run test --workspaces",
     "db:generate": "npm run db:generate -w @appsec/server",
     "db:migrate": "npm run db:migrate -w @appsec/server",
-    "start": "npm run start -w @appsec/server"
+    "start": "npm run start -w @appsec/server",
+    "ai:evaluate": "npm run build -w @appsec/shared && npm run ai:evaluate -w @appsec/server --"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.0",

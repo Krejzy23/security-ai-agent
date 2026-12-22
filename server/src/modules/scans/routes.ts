@@ -6,11 +6,19 @@ import type { AppDatabase } from '../../db/client.js';
 import type { Config } from '../../config/index.js';
 import { projects } from '../../db/schema/index.js';
 import { approvedProject, InputError } from '../projects/source.js';
+import { approvedRepository } from '../projects/github.js';
 import { scannerRegistry } from '../scanners/registry.js';
 import type { ScanService } from './service.js';
-import { registerProjectSchema, startScanSchema } from '@appsec/shared';
+import { registerProjectSchema, startScanSchema, workflowInputSchema, bulkWorkflowSchema, vulnerabilityIdSchema, assetCriticalitySchema, cveScheduleInputSchema } from '@appsec/shared';
+import { aiRoutes } from '../ai/routes.js';
+import { AiService } from '../ai/service.js';
+import { memoryRoutes } from '../memory/routes.js';
+import { MemoryService } from '../memory/service.js';
+import { VulnerabilityService } from '../vulnerabilities/service.js';
+import { CveMonitorService } from '../cve-monitor/service.js';
+import { ReportService, renderMarkdown } from '../reports/service.js';
 
-export function auditRoutes(config: Config, database: AppDatabase, service: ScanService) {
+export function auditRoutes(config: Config, database: AppDatabase, service: ScanService, ai = new AiService(database, config), monitor = new CveMonitorService(database, config, service)) {
   const router = Router();
   const token = randomBytes(32).toString('hex');
   router.get('/session', (req, res) => {
@@ -22,7 +30,7 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   });
   router.use((req, res, next) => {
     // Unknown routes retain the generic API 404 behavior.
-    if (!/^\/(projects|scanners|scans)(\/|$)/.test(req.path)) { next(); return; }
+    if (!/^\/(projects|scanners|scans|ai|memory|vulnerabilities|cve-monitor)(\/|$)/.test(req.path)) { next(); return; }
     const provided = req.get('authorization') ?? '';
     const expected = `Bearer ${token}`;
     if (Buffer.byteLength(provided) !== Buffer.byteLength(expected) || !timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) {
@@ -31,13 +39,19 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
     }
     next();
   });
-  router.get('/projects', (_req, res) => { res.json({ data: database.db.select().from(projects).all() }); });
+  router.get('/projects', (_req, res) => { res.json({ data: database.db.select().from(projects).all().map(project => {
+      const target = project.sourceType === 'local' ? config.lab.targets.find(item => item.projectRoot === project.sourceReference) : undefined;
+      return { ...project, ...(target ? { lab: { zapUrl: target.zapUrl, zapCrawlUrls: target.zapCrawlUrls, zapActiveUrl: target.zapActiveUrl, artifact: target.artifact, dynamicAndroid: target.dynamicAndroid, expo: target.expo } } : {}) };
+    }) }); });
   router.post('/projects', async (req, res) => {
     const input = registerProjectSchema.parse(req.body);
-    const sourceReference = await approvedProject(input.path, config.approvedRoots);
+    const sourceType = input.sourceType === 'github' ? 'github' : 'local';
+    const sourceReference = input.sourceType === 'github'
+      ? approvedRepository(input.repository, input.branch, config).repository
+      : await approvedProject(input.path, config.approvedRoots);
     if (database.db.select().from(projects).where(eq(projects.sourceReference, sourceReference)).get()) throw new InputError('DUPLICATE_PROJECT', 'Project already registered', 409);
     const now = new Date().toISOString();
-    const project = { id: randomUUID(), name: input.name, sourceType: 'local' as const, sourceReference, createdAt: now, updatedAt: now };
+    const project: typeof projects.$inferSelect = { id: randomUUID(), name: input.name, sourceType, sourceReference, defaultBranch: input.sourceType === 'github' ? input.branch : null, createdAt: now, updatedAt: now };
     database.db.insert(projects).values(project).run();
     res.status(201).json({ data: project });
   });
@@ -47,11 +61,51 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   router.get('/scans', (_req, res) => { res.json({ data: service.list() }); });
   router.post('/scans', async (req, res) => {
     const input = startScanSchema.parse(req.body);
-    const id = await service.start(input.projectId, input.scanners);
+    const id = await service.start(input.projectId, input.scanners, input.branch, input.githubConsent, input.labConsent, input.activeConsent);
     res.status(202).json({ data: { id } });
   });
+  router.delete('/scans/:id', (req, res) => { const id = z.uuid().parse(req.params.id); monitor.reconcile(); res.json({ data: service.remove(id) }); });
   router.get('/scans/:id', (req, res) => { res.json({ data: service.get(req.params.id) }); });
   router.get('/scans/:id/findings', (req, res) => { res.json({ data: service.findings(req.params.id) }); });
+  router.get('/cve-monitor', (req, res) => {
+    const offset = z.coerce.number().int().min(0).max(1000000).default(0);
+    res.json({ data: monitor.inbox(offset.parse(req.query.alertOffset), offset.parse(req.query.runOffset)) });
+  });
+  router.get('/cve-monitor/unread', (_req, res) => { res.json({ data: { unread: monitor.unread() } }); });
+  router.post('/cve-monitor/schedules', async (req, res) => {
+    res.status(201).json({ data: await monitor.enable(cveScheduleInputSchema.parse(req.body)) });
+  });
+  router.post('/cve-monitor/schedules/:id/pause', (req, res) => { z.object({}).strict().parse(req.body); res.json({ data: monitor.pause(z.uuid().parse(req.params.id)) }); });
+  router.post('/cve-monitor/alerts/:id/read', (req, res) => { z.object({}).strict().parse(req.body); res.json({ data: monitor.markRead(z.uuid().parse(req.params.id)) }); });
+  const vulnerabilities = new VulnerabilityService(database, config);
+  router.get('/vulnerabilities', (_req, res) => { res.json({ data: vulnerabilities.inventory() }); });
+  router.post('/vulnerabilities/bulk', (req, res) => { res.json({ data: vulnerabilities.bulkUpdate(bulkWorkflowSchema.parse(req.body)) }); });
+  router.put('/vulnerabilities/assets/:projectId', (req, res) => {
+    const input = z.object({ criticality: assetCriticalitySchema }).strict().parse(req.body);
+    res.json({ data: vulnerabilities.setCriticality(z.uuid().parse(req.params.projectId), input.criticality) });
+  });
+  router.get('/vulnerabilities/:id/detail', (req, res) => {
+    const offset = z.coerce.number().int().min(0).max(1000000).default(0);
+    res.json({ data: vulnerabilities.detail(vulnerabilityIdSchema.parse(req.params.id), offset.parse(req.query.historyOffset), offset.parse(req.query.retestOffset)) });
+  });
+  router.put('/vulnerabilities/:id', (req, res) => {
+    res.json({ data: vulnerabilities.update(vulnerabilityIdSchema.parse(req.params.id), workflowInputSchema.parse(req.body)) });
+  });
+  const reports = new ReportService(database, config);
+  router.get('/scans/:id/report', (req, res) => {
+    const report = reports.build(z.uuid().parse(req.params.id));
+    const { findings: _findings, ...summary } = report;
+    void _findings;
+    res.json({ data: summary });
+  });
+  router.get('/scans/:id/report/export', (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const format = z.enum(['json', 'markdown']).parse(req.query.format);
+    const report = reports.build(id);
+    res.attachment(`appsec-scan-${id}.${format === 'json' ? 'json' : 'md'}`);
+    res.type(format === 'json' ? 'application/json' : 'text/markdown');
+    res.send(format === 'json' ? JSON.stringify(report, null, 2) : renderMarkdown(report));
+  });
   router.post('/scans/:id/cancel', (req, res) => { res.json({ data: service.cancel(req.params.id) }); });
   router.get('/scans/:id/events', (req, res) => {
     const id = req.params.id;
@@ -59,14 +113,21 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
     res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
     res.flushHeaders();
     const send = () => {
-      const scan = service.get(id);
-      res.write(`data: ${JSON.stringify(scan)}\n\n`);
-      if (!['queued', 'running'].includes(scan.status)) res.end();
+      try {
+        const scan = service.get(id);
+        res.write(`data: ${JSON.stringify(scan)}\n\n`);
+        if (!['queued', 'running'].includes(scan.status)) res.end();
+      } catch (error) {
+        if (error instanceof InputError && error.code === 'NOT_FOUND') res.end();
+        else res.destroy();
+      }
     };
     const timer = setInterval(send, 500);
     res.on('close', () => clearInterval(timer));
     send();
   });
+  router.use('/ai', aiRoutes(ai));
+  router.use('/memory', memoryRoutes(new MemoryService(database, config)));
   router.use((error: unknown, _req: unknown, res: import('express').Response, next: import('express').NextFunction) => {
     if (error instanceof InputError) { res.status(error.status).json({ error: { code: error.code, message: error.message } }); return; }
     if (error instanceof z.ZodError) { res.status(400).json({ error: { code: 'INVALID_REQUEST', message: 'Invalid request data' } }); return; }

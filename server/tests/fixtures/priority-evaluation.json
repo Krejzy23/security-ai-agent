@@ -1,0 +1,8 @@
+[
+  { "id": "confirmed-critical", "expected": "urgent", "scenario": "Human-confirmed reachable critical issue without compensating control." },
+  { "id": "confirmed-high", "expected": "high", "scenario": "Human-confirmed high-impact weakness requiring remediation." },
+  { "id": "bounded-medium", "expected": "normal", "scenario": "Confirmed issue with limited exposure and documented control." },
+  { "id": "false-positive", "expected": "low", "scenario": "Human-reviewed scanner false positive." },
+  { "id": "unknown-case", "expected": "unknown", "scenario": "Available evidence is insufficient to label priority." },
+  { "id": "unresolved-high", "expected": "high", "scenario": "Human-reviewed high-priority issue, model may abstain." }
+]

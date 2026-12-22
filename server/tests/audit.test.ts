@@ -119,6 +119,11 @@ describe('isolated npm audit', () => {
     expect(result.findings).toHaveLength(1);
     expect(result.findings[0]).toMatchObject({ packageName: 'lodash', packageVersion: '4.17.20', severity: 'high', ruleId: 'npm:12345' });
     expect(result.findings[0]?.description).not.toContain('Synthetic offline advisory');
+    const withCvss = JSON.parse(fixture);
+    withCvss.vulnerabilities.lodash.via[0].cvss = { score: 8.1, vectorString: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' };
+    expect(normalizeAudit(JSON.stringify(withCvss), 1, packages, 'run').findings[0]).toMatchObject({ cvssScore: 8.1, cvssVector: withCvss.vulnerabilities.lodash.via[0].cvss.vectorString });
+    withCvss.vulnerabilities.lodash.via[0].cvss = { score: 100, vectorString: 'synthetic-server-key' };
+    expect(normalizeAudit(JSON.stringify(withCvss), 1, packages, 'run').findings[0]).toMatchObject({ cvssScore: null, cvssVector: null });
     expect(normalizeAudit(fixture, 1, packages, 'other').findings[0]?.fingerprint).toBe(result.findings[0]?.fingerprint);
     expect(() => normalizeAudit(fixture, 0, packages, 'run')).toThrow();
     expect(() => normalizeAudit('{"error":{"summary":"secret"}}', 1, packages, 'run')).toThrow();

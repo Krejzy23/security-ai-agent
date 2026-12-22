@@ -1,0 +1,8 @@
+[
+  { "id": "confirmed-critical", "baseline": "high", "withMemory": "urgent" },
+  { "id": "confirmed-high", "baseline": "high", "withMemory": "high" },
+  { "id": "bounded-medium", "baseline": "high", "withMemory": "normal" },
+  { "id": "false-positive", "baseline": "normal", "withMemory": "low" },
+  { "id": "unknown-case", "baseline": "normal", "withMemory": "unknown" },
+  { "id": "unresolved-high", "baseline": "unknown", "withMemory": "unknown" }
+]

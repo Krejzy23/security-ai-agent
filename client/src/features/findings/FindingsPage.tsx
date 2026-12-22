@@ -1,0 +1,384 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowRight,
+  Bot,
+  BookOpenCheck,
+  ChevronLeft,
+  ChevronRight,
+  Search,
+} from "lucide-react";
+import type { Finding, ScanDetail } from "../../lib/audit";
+import {
+  Badge,
+  EmptyState,
+  field,
+  Panel,
+  secondary,
+  scannerNames,
+} from "../../components/ui";
+
+const severities = ["critical", "high", "medium", "low", "info", "unknown"];
+const PAGE_SIZE = 25;
+
+export function filterFindings(
+  rows: Finding[],
+  query: string,
+  severity: string,
+  review: string,
+  category: string,
+) {
+  const q = query.trim().toLowerCase();
+  return rows
+    .filter(
+      (row) =>
+        (severity === "all" || row.severity === severity) &&
+        (review === "all" || row.reviewStatus === review) &&
+        (category === "all" || row.category === category) &&
+        [
+          row.title,
+          row.ruleId,
+          row.packageName,
+          row.packageVersion,
+          row.relativePath,
+          ...row.identifiers,
+        ].some((value) => value?.toLowerCase().includes(q)),
+    )
+    .sort(
+      (a, b) =>
+        (severities.indexOf(a.severity) < 0
+          ? 99
+          : severities.indexOf(a.severity)) -
+        (severities.indexOf(b.severity) < 0
+          ? 99
+          : severities.indexOf(b.severity)),
+    );
+}
+
+export function FindingsPage({
+  findings,
+  runs,
+  initialFinding,
+  onReview,
+  onAi,
+}: {
+  findings: Finding[];
+  runs: ScanDetail["runs"];
+  initialFinding?: string;
+  onReview: (id: string) => void;
+  onAi: (id: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [severity, setSeverity] = useState("all");
+  const [review, setReview] = useState("all");
+  const [category, setCategory] = useState("all");
+  const [scanner, setScanner] = useState("all");
+  const [selected, setSelected] = useState(initialFinding ?? "");
+  const [page, setPage] = useState(0);
+  const runsById = useMemo(
+    () => new Map(runs.map((run) => [run.id, run])),
+    [runs],
+  );
+  const rows = useMemo(
+    () =>
+      filterFindings(
+        findings.filter(
+          (finding) =>
+            scanner === "all" ||
+            runsById.get(finding.scannerRunId)?.scannerId === scanner,
+        ),
+        query,
+        severity,
+        review,
+        category,
+      ),
+    [findings, query, severity, review, category, scanner, runsById],
+  );
+  const last = Math.max(0, Math.ceil(rows.length / PAGE_SIZE) - 1);
+  const currentPage = Math.min(page, last);
+  const active = findings.find((finding) => finding.id === selected);
+  const detailRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (selected) detailRef.current?.scrollIntoView({ block: "center" });
+  }, [selected]);
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+        {severities.map((value) => (
+          <button
+            key={value}
+            className={`app-stat text-left ${severity === value ? "ring-1 ring-teal-400" : ""}`}
+            onClick={() => {
+              setSeverity(severity === value ? "all" : value);
+              setPage(0);
+            }}
+          >
+            <Badge value={value} />
+            <p className="mt-2 text-2xl font-semibold">
+              {findings.filter((f) => f.severity === value).length}
+            </p>
+          </button>
+        ))}
+      </div>
+      <Panel
+        title="Finding inventory"
+        description="Filter by severity, scanner, category and human review status. Select a row to inspect it."
+      >
+        <div className="mb-4 grid gap-3 md:grid-cols-2 xl:grid-cols-[minmax(160px,1.8fr)_1fr_1fr_1fr_1fr]">
+          <label className="relative">
+            <Search
+              className="absolute left-3 top-3 text-slate-500"
+              size={16}
+            />
+            <input
+              aria-label="Search vulnerabilities"
+              className="app-field pl-9"
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setPage(0);
+              }}
+              placeholder="Search package, rule, CVE…"
+            />
+          </label>
+          <select
+            aria-label="Filter scanner"
+            className={field}
+            value={scanner}
+            onChange={(event) => {
+              setScanner(event.target.value);
+              setPage(0);
+            }}
+          >
+            <option value="all">All scanners</option>
+            {[...new Set(runs.map((run) => run.scannerId))].map((id) => (
+              <option key={id} value={id}>
+                {scannerNames[id] ?? id}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Filter severity"
+            className={field}
+            value={severity}
+            onChange={(event) => {
+              setSeverity(event.target.value);
+              setPage(0);
+            }}
+          >
+            <option value="all">All severities</option>
+            {severities.map((value) => (
+              <option key={value}>{value}</option>
+            ))}
+          </select>
+          <select
+            aria-label="Filter category"
+            className={field}
+            value={category}
+            onChange={(event) => {
+              setCategory(event.target.value);
+              setPage(0);
+            }}
+          >
+            <option value="all">All categories</option>
+            {[...new Set(findings.map((f) => f.category))]
+              .sort()
+              .map((value) => (
+                <option key={value}>{value}</option>
+              ))}
+          </select>
+          <select
+            aria-label="Filter review status"
+            className={field}
+            value={review}
+            onChange={(event) => {
+              setReview(event.target.value);
+              setPage(0);
+            }}
+          >
+            <option value="all">All review states</option>
+            <option value="unreviewed">Unreviewed</option>
+            <option value="confirmed">Confirmed</option>
+            <option value="false_positive">False positive</option>
+          </select>
+        </div>
+        {rows.length ? (
+          <div className="app-table-wrap">
+            <table className="app-table">
+              <thead>
+                <tr>
+                  <th>Severity</th>
+                  <th>Finding / rule</th>
+                  <th>Scanner / category</th>
+                  <th>Review status</th>
+                  <th>
+                    <span className="sr-only">Details</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows
+                  .slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE)
+                  .map((finding) => (
+                    <tr
+                      key={finding.id}
+                      className={
+                        selected === finding.id ? "bg-teal-950/30" : ""
+                      }
+                    >
+                      <td>
+                        <Badge value={finding.severity} />
+                      </td>
+                      <td>
+                        <p className="max-w-sm text-sm font-medium break-words">
+                          {finding.title}
+                        </p>
+                        <p className="mt-1 break-all text-xs text-slate-400">
+                          {finding.packageName
+                            ? `${finding.packageName}@${finding.packageVersion} · `
+                            : ""}
+                          {finding.ruleId}
+                        </p>
+                      </td>
+                      <td className="text-xs">
+                        <p>
+                          {scannerNames[
+                            runsById.get(finding.scannerRunId)?.scannerId ?? ""
+                          ] ??
+                            runsById.get(finding.scannerRunId)?.scannerId ??
+                            "Unknown"}
+                        </p>
+                        <p className="mt-1 uppercase text-slate-400">
+                          {finding.category}
+                        </p>
+                      </td>
+                      <td>
+                        <Badge value={finding.reviewStatus} />
+                      </td>
+                      <td>
+                        <button
+                          className="text-teal-300"
+                          onClick={() => setSelected(finding.id)}
+                          aria-label={`Open ${finding.title}`}
+                        >
+                          <ArrowRight size={17} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <EmptyState
+            title={
+              findings.length
+                ? "No matching findings"
+                : "No findings in this scan"
+            }
+            description="Adjust filters or select another scan."
+          />
+        )}
+        <div className="mt-4 flex items-center justify-between gap-2 text-xs text-slate-400">
+          <p>
+            {rows.length
+              ? `${currentPage * PAGE_SIZE + 1}–${Math.min(rows.length, (currentPage + 1) * PAGE_SIZE)} of ${rows.length}`
+              : "0 findings"}
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              className={secondary}
+              aria-label="Previous page"
+              disabled={currentPage === 0}
+              onClick={() => setPage(currentPage - 1)}
+            >
+              <ChevronLeft size={16} />
+            </button>
+            <button
+              className={secondary}
+              aria-label="Next page"
+              disabled={currentPage >= last}
+              onClick={() => setPage(currentPage + 1)}
+            >
+              <ChevronRight size={16} />
+            </button>
+          </div>
+        </div>
+      </Panel>
+      {active && (
+        <div ref={detailRef}>
+          <Panel
+            title={active.title}
+            description={active.ruleId}
+            action={
+              <button className={secondary} onClick={() => setSelected("")}>
+                Close details
+              </button>
+            }
+          >
+            <div className="flex flex-wrap gap-2">
+              <Badge value={active.severity} />
+              <Badge value={active.reviewStatus} />
+            </div>
+            <p className="mt-4 text-sm leading-relaxed text-slate-300">
+              {active.description}
+            </p>
+            <div className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
+              <div>
+                <p className="app-kicker">Scanner provenance</p>
+                <p className="mt-1">
+                  {scannerNames[
+                    runsById.get(active.scannerRunId)?.scannerId ?? ""
+                  ] ??
+                    runsById.get(active.scannerRunId)?.scannerId ??
+                    "Unknown"}{" "}
+                  · {runsById.get(active.scannerRunId)?.version ?? "—"}
+                </p>
+              </div>
+              <div>
+                <p className="app-kicker">Original severity / confidence</p>
+                <p className="mt-1 break-all">
+                  {active.originalSeverity ?? "—"} · {active.confidence ?? "—"}
+                </p>
+              </div>
+              <div>
+                <p className="app-kicker">Location</p>
+                <p className="mt-1 break-all font-mono text-xs text-slate-300">
+                  {active.relativePath ?? "—"}
+                  {active.line ? `:${active.line}` : ""}
+                </p>
+              </div>
+              <div>
+                <p className="app-kicker">Package</p>
+                <p className="mt-1 break-all">
+                  {active.packageName
+                    ? `${active.packageName}@${active.packageVersion}`
+                    : "—"}
+                </p>
+              </div>
+              <div>
+                <p className="app-kicker">Identifiers</p>
+                <p className="mt-1 break-all text-slate-300">
+                  {active.identifiers.join(", ") || "None reported"}
+                </p>
+              </div>
+              <div>
+                <p className="app-kicker">Evidence</p>
+                <p className="mt-1 text-slate-400">
+                  {active.redactedEvidence ?? "No evidence stored"}
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex flex-wrap gap-2">
+              <button className={secondary} onClick={() => onReview(active.id)}>
+                <BookOpenCheck size={16} /> Human review
+              </button>
+              <button className={secondary} onClick={() => onAi(active.id)}>
+                <Bot size={16} /> AI assessment
+              </button>
+            </div>
+          </Panel>
+        </div>
+      )}
+    </div>
+  );
+}

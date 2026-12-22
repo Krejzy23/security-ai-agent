@@ -8,6 +8,55 @@
       "when": 1797869531369,
       "tag": "0000_sloppy_hannibal_king",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797873601656,
+      "tag": "0001_amusing_marvex",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797875010732,
+      "tag": "0002_puzzling_magdalene",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797875903907,
+      "tag": "0003_slimy_morlocks",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797921083042,
+      "tag": "0004_powerful_cardiac",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797922803412,
+      "tag": "0005_eager_angel",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797924378051,
+      "tag": "0006_orange_moonstone",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797937540146,
+      "tag": "0007_ordinary_sway",
+      "breakpoints": true
     }
   ]
 }

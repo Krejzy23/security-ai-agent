@@ -1,6 +1,9 @@
 import { z } from 'zod';
-import { errorResponseSchema, projectSchema, scanSchema, scanDetailSchema, findingSchema, scannerIdSchema } from '@appsec/shared';
-import type { ScannerId } from '@appsec/shared';
+import { cveMonitorSchema, cveScheduleSchema, type CveScheduleInput } from '@appsec/shared';
+import { vulnerabilityInventorySchema, vulnerabilityDetailSchema, workflowSchema, bulkWorkflowResultSchema, assetRiskSchema, type WorkflowInput, type BulkWorkflowInput, type AssetCriticality } from '@appsec/shared';
+import { errorResponseSchema, projectSchema, scanSchema, scanDetailSchema, findingSchema, scannerIdSchema, aiActionSchema, aiSettingsSchema, aiUsageSchema, memoryEntrySchema, evaluationSchema, reportSummarySchema } from '@appsec/shared';
+import type { ScannerId, AiProviderId, AiTool } from '@appsec/shared';
+import type { findingReviewSchema, aiFeedbackSchema, projectNoteSchema, testObservationSchema } from '@appsec/shared';
 
 let token: Promise<string> | undefined;
 async function session() {
@@ -31,11 +34,45 @@ export const auditApi = {
   projects: () => data('/projects', z.array(projectSchema)),
   scanners: () => data('/scanners', z.array(scannerSchema)),
   register: (name: string, path: string) => data('/projects', projectSchema, 'POST', { name, path, authorized: true }),
+  registerGitHub: (name: string, repository: string, branch: string) => data('/projects', projectSchema, 'POST', { name, sourceType: 'github', repository, branch, authorized: true }),
   scans: () => data('/scans', z.array(scanSchema)),
   scan: (id: string) => data(`/scans/${id}`, scanDetailSchema),
-  start: (projectId: string, scanners: ScannerId[], networkConsent: boolean) => data('/scans', z.object({ id: z.string() }), 'POST', { projectId, scanners, networkConsent }),
+  start: (projectId: string, scanners: ScannerId[], networkConsent: boolean, githubConsent = false, branch?: string, labConsent = false, activeConsent = false) => data('/scans', z.object({ id: z.string() }), 'POST', { projectId, scanners, networkConsent, githubConsent, labConsent, activeConsent, ...(branch !== undefined ? { branch } : {}) }),
   findings: (id: string) => data(`/scans/${id}/findings`, z.array(findingSchema)),
   cancel: (id: string) => data(`/scans/${id}/cancel`, scanDetailSchema, 'POST', {}),
+  remove: (id: string) => data(`/scans/${id}`, z.object({ id: z.string() }), 'DELETE'),
+};
+export const aiApi = {
+  settings: () => data('/ai/settings', aiSettingsSchema),
+  actions: (scanId: string) => data(`/ai/scans/${scanId}`, z.array(aiActionSchema)),
+  usage: (scanId: string) => data(`/ai/scans/${scanId}/usage`, aiUsageSchema),
+  draft: (scanId: string, findingId: string, provider: AiProviderId, useMemory = false) => data('/ai/drafts', aiActionSchema, 'POST', { scanId, findingId, provider, useMemory }),
+  approve: (id: string, cloudConsent: boolean, paidConsent: boolean) => data(`/ai/actions/${id}/approve`, aiActionSchema, 'POST', { approved: true, cloudConsent, paidConsent }),
+  reject: (id: string) => data(`/ai/actions/${id}/reject`, aiActionSchema, 'POST', {}),
+  tool: (id: string, tool: AiTool) => data(`/ai/actions/${id}/tool`, aiActionSchema, 'POST', { approved: true, tool }),
+};
+export const memoryApi = {
+  entries: (projectId: string, offset = 0) => data(`/memory/projects/${projectId}?offset=${offset}`, z.array(memoryEntrySchema)),
+  evaluation: (projectId: string) => data(`/memory/projects/${projectId}/evaluation`, evaluationSchema),
+  review: (input: z.input<typeof findingReviewSchema>) => data('/memory/reviews', memoryEntrySchema, 'POST', input),
+  feedback: (input: z.input<typeof aiFeedbackSchema>) => data('/memory/feedback', memoryEntrySchema, 'POST', input),
+  note: (input: z.input<typeof projectNoteSchema>) => data('/memory/notes', memoryEntrySchema, 'POST', input),
+  test: (input: z.input<typeof testObservationSchema>) => data('/memory/tests', memoryEntrySchema, 'POST', input),
+  revoke: (id: string) => data(`/memory/entries/${id}/revoke`, memoryEntrySchema, 'POST', {}),
+};
+export const reportApi = {
+  summary: (scanId: string) => data(`/scans/${scanId}/report`, reportSummarySchema),
+  download: async (scanId: string, format: 'json' | 'markdown') => {
+    const response = await request(`/scans/${scanId}/report/export?format=${format}`);
+    const url = URL.createObjectURL(await response.blob());
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `appsec-scan-${scanId}.${format === 'json' ? 'json' : 'md'}`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
 };
 export type Project = z.infer<typeof projectSchema>;
 export type Scan = z.infer<typeof scanSchema>;
@@ -62,3 +99,20 @@ export async function watchScan(id: string, signal: AbortSignal, onScan: (scan: 
     }
   } finally { await reader.cancel().catch(() => undefined); }
 }
+
+export const vulnerabilityApi = {
+  inventory: () => data('/vulnerabilities', vulnerabilityInventorySchema),
+  detail: (id: string, historyOffset = 0, retestOffset = 0) => data(`/vulnerabilities/${id}/detail?historyOffset=${historyOffset}&retestOffset=${retestOffset}`, vulnerabilityDetailSchema),
+  bulk: (input: BulkWorkflowInput) => data('/vulnerabilities/bulk', bulkWorkflowResultSchema, 'POST', input),
+  setCriticality: (projectId: string, criticality: AssetCriticality) => data(`/vulnerabilities/assets/${projectId}`, assetRiskSchema, 'PUT', { criticality }),
+  update: (id: string, workflow: WorkflowInput) => data(`/vulnerabilities/${id}`, workflowSchema, 'PUT', workflow),
+};
+
+const unreadCveSchema = z.object({ unread: z.number().int().nonnegative() });
+export const cveApi = {
+  inbox: (alertOffset = 0, runOffset = 0) => data(`/cve-monitor?alertOffset=${alertOffset}&runOffset=${runOffset}`, cveMonitorSchema),
+  unread: () => data('/cve-monitor/unread', unreadCveSchema),
+  enable: (input: CveScheduleInput) => data('/cve-monitor/schedules', cveScheduleSchema, 'POST', input),
+  pause: (id: string) => data(`/cve-monitor/schedules/${id}/pause`, cveScheduleSchema, 'POST', {}),
+  read: (id: string) => data(`/cve-monitor/alerts/${id}/read`, unreadCveSchema, 'POST', {}),
+};

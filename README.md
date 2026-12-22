@@ -1,6 +1,6 @@
 # AppSec Platform
 
-Local-first application security workspace for explicitly authorized projects. Milestone 3 supports npm dependency audits, local Semgrep static analysis and Gitleaks secret detection, with persistent findings and live scan progress.
+Local-first application security workspace for explicitly authorized projects. Supports local and GitHub sources, npm/OSV dependency audits, Semgrep, Gitleaks and static Trivy configuration checks, with persistent findings, live scan progress, optional AI-assisted review and report exports.
 
 ## macOS setup
 
@@ -68,6 +68,235 @@ Default approved versions: Semgrep `1.190.0`, Gitleaks `8.30.1`. If you install 
 
 Local source scanning has a limited rule set and file coverage; it cannot establish that an application is secure. No target code or repository configuration is executed. The CLI binaries are trusted local executables, with data transfer disabled through their supported flags and configuration, rather than a separate OS-level network sandbox.
 
+### Extended scanners (milestone 7)
+
+```sh
+brew install osv-scanner trivy
+osv-scanner --version
+trivy --version
+```
+
+Default approved versions: `OSV_SCANNER_VERSION=2.8.0` and `TRIVY_VERSION=0.77.0`. Executables default to `/opt/homebrew/bin/osv-scanner` and `/opt/homebrew/bin/trivy`, with optional absolute path overrides `OSV_SCANNER_CLI_PATH` and `TRIVY_CLI_PATH`. Availability is checked against the exact configured version.
+
+- **OSV-Scanner:** scans the validated, isolated npm package-lock snapshot, uses the OSV vulnerability service, and requires explicit network consent before each scan. Dependency names and versions may leave the machine. Dependency resolution, call analysis and remediation commands are disabled. Package coverage and group/exit consistency are checked. Aliases within OSV advisory groups are retained without duplicating that group. Severity is normalized from categorical advisory metadata when provided; otherwise it is unknown (a supplied CVSS vector may be retained). Other lockfile ecosystems need individual safe snapshot adapters.
+- **Trivy config:** uses its bundled local checks for Dockerfiles, Kubernetes YAML, AWS CloudFormation templates and Azure ARM templates. JSON templates are limited to conventional names (`template.json`, `azuredeploy.json`, `*.template.json`, `*.arm.json`, `*.cloudformation.json`). It receives a filtered private text snapshot, no original configuration or ignore files, and no secret or vulnerability database scan. Check updates, version checks and telemetry are disabled. It does not build/pull images, contact clusters, scan Terraform or evaluate Helm. No applicable configuration is reported as an incompatible/skipped run. Check exceptions retain valid findings and mark report coverage incomplete.
+
+The adapters use the existing bounded CLI runner, isolated temporary workspaces and structured result normalization. See [OSV source scanning](https://google.github.io/osv-scanner/usage/scan-source) and [Trivy config CLI](https://trivy.dev/docs/dev/docs/references/configuration/cli/trivy_config/). Review binary and bundled-rule licenses before redistribution. Expo Doctor, Firebase emulator testing, active web scanning and mobile artifact inspection remain optional future integrations requiring additional execution/isolation controls.
+
+## Authorized GitHub projects
+
+GitHub access requires the operator to authorize exact `owner/repository` identifiers in the root `.env` before restarting the app:
+
+```dotenv
+APPROVED_GITHUB_REPOS=["your-account/your-repository"]
+```
+
+For private repositories, optionally set `APPSEC_GITHUB_TOKEN` in the private `.env` or shell to a least-privilege, read-only GitHub token restricted to the approved repositories. The token stays server-side and is used only for the authenticated HTTPS fetch. It is not accepted through the API or stored in SQLite. Public repositories work without a token.
+
+Choose **GitHub repository** in the project registration form and enter the approved identifier and default branch (e.g. `main`). A branch can be overridden on each scan. Confirm GitHub network access independently from npm audit consent. Registration itself does not contact GitHub.
+
+For each GitHub scan, the server creates a private temporary Git repository, shallow-fetches the exact branch ref over HTTPS from github.com, verifies the full commit SHA, checks the tree against file/count limits, and checks out that commit detached. The same checkout is used for all selected scanners. The branch and verified commit appear in scan details and are saved with scan history. Source preparation failures are separate from scanner findings.
+
+Git uses a fixed local executable, empty template and hooks, disabled system/global configuration, disabled redirects, credential helpers, submodule recursion and LFS smudging. No external URL, SSH, local path, tag or arbitrary Git arguments are accepted via the API. Checkout is bounded to 20,000 tree entries and 128 MiB of declared blob content, monitored with a 256 MiB temporary workspace threshold and a two-minute fetch timeout. The disk threshold is checked periodically and is not an OS filesystem quota. The private workspace is removed after scans complete or are cancelled; gitlinks and symlink contents are not followed by scanners. Local projects retain existing behavior without claiming an exact commit for mutable working directories.
+
+For an existing installation, stop the dev server before running `npm run db:migrate` and restarting. The migration adds GitHub projects and branch/source-error metadata while preserving existing projects and scan history.
+
 The local API restricts Host and Origin, binds to loopback and requires a per-process session bearer for privileged routes. The session is obtained by the same-origin frontend using a custom header. It protects against cross-origin browser requests; local processes running as the same user remain trusted. The authorized roots must be maintained by the local operator. Concurrent modifications to authorized files by other local processes are outside the isolation guarantees.
 
+## Optional AI assistant
+
+The application works with both providers disabled. AI requests are separate from scanner findings and human verdicts. In a finished scan, select a finding and an available provider in **AI assistant**, prepare a draft, inspect the exact metadata preview, then approve or reject the request. Each approved action can run at most once.
+
+### Local Ollama
+
+Install Ollama separately if desired and run it in local-only mode with `OLLAMA_NO_CLOUD=1` (or set `disable_ollama_cloud` in its server configuration). Choose and install a local model yourself; this application never downloads models. Set in the root `.env`:
+
+```dotenv
+AI_OLLAMA_ENABLED=true
+AI_OLLAMA_MODEL=your-installed-model:tag
+```
+
+The backend uses only `http://127.0.0.1:11434`, rejects cloud/remote model names and checks model metadata before inference. The local Ollama daemon must be trusted and configured to disable cloud features. No API key is needed. See [Ollama local-only configuration](https://docs.ollama.com/faq).
+
+### OpenAI API
+
+To opt in to paid cloud API usage, choose a supported model and verify its current input/output pricing with your OpenAI account. Set server-only values in the private root `.env` or shell:
+
+```dotenv
+AI_OPENAI_ENABLED=true
+AI_OPENAI_MODEL=your-approved-model-id
+OPENAI_API_KEY=your-server-only-key
+AI_OPENAI_INPUT_USD_PER_MTOK=your-reviewed-input-price
+AI_OPENAI_OUTPUT_USD_PER_MTOK=your-reviewed-output-price
+```
+
+Replace placeholders with actual values; prices are numeric USD per million tokens. The UI requires both explicit metadata transfer consent and paid usage consent for every request. OpenAI calls go only to its Responses API with response storage disabled. No API key is returned to the frontend. See [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) and [pricing](https://openai.com/api/pricing/). Provider retention policies still apply.
+
+### Tools and budgets
+
+The model may propose one allowlisted read-only tool: `scan_summary` or `related_findings`. These return severity counts for the selected scan or matching rule, scoped by the persisted finding and scan IDs. A user must explicitly approve tool execution. Tool results create a new pending request with a fresh preview and approval; the model cannot invoke the tool automatically or choose paths, commands or IDs. AI suggestions are advisory, not verified tests.
+
+Only allowlisted structured scanner metadata is sent: scanner/category, severity, rule/advisory identifiers and (for SCA) package name/version. Source code, file paths, project names, raw evidence, scanner descriptions and secrets are excluded. Responses use a strict schema and credential-pattern redaction. Arbitrary model output is untrusted text; no commands or changes are executed.
+
+Limits are configurable through `AI_SCAN_TOKEN_LIMIT`, `AI_DAILY_TOKEN_LIMIT`, `AI_MAX_OUTPUT_TOKENS` and `AI_DAILY_USD_LIMIT`. The app reserves conservative estimated input tokens plus the maximum output and estimated cost before calling a provider, using the supplied prices. It records provider-reported input/output tokens and cost estimates per request, scan and model, and retains reservations for failures with unknown usage. Daily budgets reset by UTC date. Cost estimates are not provider billing guarantees; configure a separate provider-side spending limit as appropriate. Actual reported usage takes precedence over estimates.
+
+Run `npm run db:migrate` with the server stopped before first use of the AI tables. Restart after changing provider configuration.
+
+## Human review, memory and evaluation
+
+Open a finished scan and use **Human review & knowledge base** to record a confirmed finding, false positive or reset to unreviewed. You can also add a manual test outcome or a project-specific note. Each observation requires explicit human acknowledgment and is stored with its project, scan, finding and applicable scanner/commit provenance. New reviews append history and update only the human verdict field, not deterministic scanner severity or evidence.
+
+Review a completed AI assessment using its feedback form. Select whether it was helpful, partial or incorrect, and optionally label the expected priority. The most recent explicit label for that assessment is used in evaluation. Choose **Approve structured labels for future AI memory** only if you want the structured observation to be reusable. Project notes and all free-text corrections remain local; avoid entering credentials or raw source in them. Memory reuse can be revoked while the historical human review remains intact.
+
+When preparing a new AI draft, optionally select **Include approved matching human memory**. Retrieval is limited to the exact fingerprint in the same project and scanner, uses the latest observation per kind, and excludes unapproved, revoked or superseded observations. Only structured verdicts, priority corrections, ratings and human-reported test outcomes are added to the preview. The action records the exact local memory entry IDs used. If the memory changes before approval, the pending action must be recreated. The model never changes its own memory, modifies scanner rules or fine-tunes itself.
+
+The evaluation dashboard compares the AI priority to the latest human-provided expected priority, grouped by provider/model and whether memory was used. Accuracy is exact priority agreement, coverage is the fraction of non-abstaining predictions, and high-priority precision/recall use urgent/high as the positive class. Unknown human labels are excluded; unknown model predictions count as abstentions and missed high-priority predictions when appropriate. Empty denominators are displayed as unavailable. Human-rated comparisons are observational and may be influenced by review context.
+
+To exercise the offline labeled-fixture metric harness:
+
+```sh
+npm run ai:evaluate
+```
+
+By default the harness uses clearly labeled synthetic example predictions, not live model outputs. To compare actual paired predictions generated independently on the same fixtures, provide a file with one object per fixture ID, containing `id`, `baseline` and `withMemory` priorities:
+
+```sh
+npm run ai:evaluate -- /absolute/path/to/predictions.json
+```
+
+The reference cases are in `server/tests/fixtures/priority-evaluation.json`. This command performs no provider calls. Preserve the reference labels separately from the inference input when conducting a held-out evaluation.
+
+Run `npm run db:migrate` with the application stopped to create the memory table and AI provenance column.
+
+## Scan reports and export
+
+Use **Scans → History** or a scan detail to delete a completed, failed or cancelled scan after confirmation. Deletion removes its scanner runs, findings, report data, AI assessments and linked feedback in one transaction. Independent project notes and other scans remain available. Running scans and active AI requests must finish first. Aggregate AI usage is retained separately for daily budget accounting.
+
+Open **Scans** or **Reports** and select a terminal scan (completed, failed or cancelled). It summarizes saved findings by severity and human review status, identifies incomplete scans, and compares against the previous terminal scan on the same project and branch. Only pairs of completed scanner runs with the same scanner version and adapter revision, without recorded check exceptions, are comparable. The comparison uses scanner-specific fingerprints and shows new, unchanged and not-observed findings; absence is not evidence that a vulnerability was fixed. Coverage changes or rule changes can affect the comparison.
+
+Use **Markdown** or **JSON** to download a local report. Scanner coverage metrics, category counts, comparison detail links and AI assessment metadata are available in the report view. Vulnerabilities can be filtered by scanner and show original severity and provenance. Both formats contain scan/branch/commit metadata, scanner outcomes, findings with original and normalized severity, human verdicts, comparison results, and separate AI assessment metadata. JSON is versioned (`schemaVersion: 1`). The report excludes approved absolute source directories, raw evidence, free-text human notes, prompts, credentials and raw AI prose; credential-pattern redaction is applied to displayed metadata. Markdown fields are escaped to prevent raw HTML/Markdown injection. The authenticated API provides `GET /api/scans/:id/report` and `GET /api/scans/:id/report/export?format=json|markdown`. No report is sent to any external service, and partial scan results are explicitly marked.
+
 See [architecture](docs/architecture.md).
+
+## Isolated web and mobile testing
+
+The **Testing lab** page runs one specialized scanner at a time for a registered local asset. The platform never starts the target app, builds a mobile artifact, installs dependencies, or executes repository configuration. Configure an exact approved project and the corresponding test scope in the private root `.env` file:
+
+```dotenv
+APPROVED_PROJECT_ROOTS=["/your/canonical/test-project"]
+APPSEC_LAB_TARGETS=[{"projectRoot":"/your/canonical/test-project","zapUrl":"http://127.0.0.1:9191/test","artifact":"artifacts/test.apk","expo":true}]
+```
+
+All lab tools are disabled until configured. Use disposable isolated test environments with no production credentials, no sensitive test traffic and restricted outbound networking. The server accepts literal loopback HTTP endpoints with explicit high ports; the API/dev-server ports and configured scanner service ports cannot be test targets. Keys remain in the private server configuration.
+
+- **OWASP ZAP:** prepare a dedicated local ZAP daemon with a fresh empty session, enabled passive rules, scope-only filtering disabled and an API key. Configure `ZAP_API_URL`, `ZAP_API_KEY` and `ZAP_VERSION` with its exact version. The approved URL must address an already running test app within the daemon's loopback environment. The adapter makes one GET via the API, disables redirect following, waits for the passive queue, checks the exact HTTP history and alert counts and imports redacted rule identifiers. ZAP 2.17 site-tree root placeholders are accepted only when they have no actual response, no request/response body and no latency; additional real HTTP requests are rejected. The default OWASP ZAP mode remains passive. Dispose of the session after each run. See [ZAP API](https://www.zaproxy.org/docs/api/).
+- **Controlled crawl (`zap-crawl`):** configure `zapCrawlUrls` as an explicit list of up to ten same-origin URLs including `zapUrl`. The crawler follows only literal approved links, up to three link levels, using GET without redirect following, form submission or JavaScript execution.
+- **Restricted active test (`zap-active`):** configure `zapActiveUrl` as one same-origin GET endpoint with one query parameter and `zapActiveIsolated: true` only after independently enforcing network isolation. Use a disposable test environment and provide separate active consent for each run. ZAP uses protected mode, one exact-path context, one reflected-XSS rule (40012), LOW strength, one thread, a one-minute scanner limit and monitored 100-request ceiling. The history is verified against the exact approved endpoint and parameter; out-of-scope traffic or incomplete output fails the run. The limit is monitored, so in-flight requests can occur before cancellation takes effect. No authentication or production targets.
+- **MobSF:** prepare a dedicated disposable local instance with outbound networking disabled, synchronous static analysis enabled and bounded resources; configure `MOBSF_API_URL`, `MOBSF_API_KEY` and `MOBSF_VERSION`. Use a fresh instance with no scans. APK/IPA paths must be relative to the registered root, regular files without symlinks or hardlinks, ZIP-signature verified and at most 64 MiB. The adapter uploads the approved file, validates the upload hash, requests static analysis and the scorecard, checks the reported version, persists redacted observations and requests deletion of the uploaded copy on completion. It does not install or run the application. See [MobSF API implementation](https://github.com/MobSF/Mobile-Security-Framework-MobSF/blob/master/mobsf/MobSF/views/api/api_static_analysis.py).
+- **Expo Doctor:** prepare a trusted local container image containing the exact version of the `expo-doctor` executable and the trusted Expo SDK matching the selected project lockfile. Configure `EXPO_DOCTOR_IMAGE` (digest-pinned image or local content ID already present locally), `EXPO_DOCTOR_VERSION`, `EXPO_DOCTOR_SDK_VERSION` and optionally `DOCKER_CLI_PATH`. The app uses the local Docker socket, no image pulls, no container networking, read-only filesystem, unprivileged user, resource limits and a read-only sanitized npm manifest/lock snapshot. The dependency must be Expo, with a synchronized npm lockfile. Project JavaScript, plugins, native files and installed dependencies are not mounted; diagnostics intentionally cover only the restricted snapshot and may report missing dependencies or offline checks. The recorded check totals and failure counts are diagnostic data rather than vulnerabilities. See [Expo Doctor](https://docs.expo.dev/develop/tools/#expo-doctor).
+
+The app enforces explicit per-run lab consent and prohibits mixing lab scanners into static scans. Cancellation stops waiting for the local service; a remote process may still be running. When a service run is cancelled, fails or times out, stop and dispose of the dedicated lab before retrying. ZAP and MobSF isolation and resource containment must be established by the operator who runs those services. Static and lab scans have separate modes; lab fingerprint comparisons are disabled because environment/artifact identity can change. No tool or container image is downloaded automatically.
+
+To prepare the optional Expo Doctor image after choosing an exact trusted Node base digest and Expo Doctor version, build the small local image below. This is a separate operator action that downloads the approved base and package; the platform itself performs no downloads.
+
+```sh
+docker build --build-arg NODE_IMAGE='node:22@sha256:<approved-base-digest>' \
+  --build-arg DOCTOR_VERSION='<approved-expo-doctor-version>' \
+  --build-arg DOCTOR_SDK_VERSION='<exact-locked-expo-version>' \
+  -t appsec-expo-doctor -f tools/expo-doctor.Dockerfile tools
+docker image inspect appsec-expo-doctor --format '{{.Id}}'
+```
+
+Set `EXPO_DOCTOR_IMAGE` to that exact `sha256:...` local image ID and `EXPO_DOCTOR_VERSION` to the chosen package version. Set `EXPO_DOCTOR_SDK_VERSION` to the exact SDK version in the image. For Colima, set `DOCKER_SOCKET_PATH` to the dedicated local Unix socket and `EXPO_DOCTOR_SNAPSHOT_ROOT` to a private canonical directory mounted read-only into that VM. The default socket is `/var/run/docker.sock`.
+
+
+### Local ZAP validation on macOS
+
+The dedicated Colima profile `appsec-lab` uses an internal Docker bridge and the official ZAP Bare image. The test target runs in the ZAP container's network namespace on `127.0.0.1:9191/test`. Docker ignores port publishing for internal networks, so `tools/zap-lab.sh` opens an authenticated SSH tunnel bound only to host loopback port 8090, preserving the isolated network.
+
+After stopping or restarting the VM, use the existing profile and containers:
+
+```sh
+colima start appsec-lab --activate=false
+docker --context colima-appsec-lab start appsec-lab-zap
+docker --context colima-appsec-lab start appsec-lab-web
+sh tools/zap-lab.sh isolate
+sh tools/zap-lab.sh forward
+```
+
+The `isolate` command applies outbound filtering in the dedicated ZAP network namespace, permitting new IPv4 TCP connections only to the fixture at `127.0.0.1:9191`. Reapply after a container restart and before enabling active testing.
+
+Open **Testing lab**, choose the applicable OWASP ZAP mode and the registered isolated fixture, review the exact URL and provide consent. ZAP requires a fresh dedicated session before each run. For this disposable test-only service, run `sh tools/zap-lab.sh reset` after reviewing the previous scan and when no scan is active. Its saved AppSec report remains available when the disposable ZAP session is reset. To close the host-only API tunnel, run `sh tools/zap-lab.sh close`.
+
+The real test with ZAP 2.17.1 performed one approved GET request and returned five passive findings (two medium, three low), with 62 enabled passive rules. Expo Doctor 1.21.9 also completed 18 diagnostic checks on the restricted SDK 54 manifest snapshot (16 passed, 2 failed).
+
+
+### Local MobSF validation on macOS
+
+The existing `appsec-lab-mobsf` container runs MobSF 4.7.2 from the pinned official image on the internal `appsec-lab-isolated` Docker network. It uses API-only mode, synchronous static analysis, disabled MCP, domain reputation, VirusTotal and upstream proxy integration. The container runs as a non-root user with dropped capabilities, no host mounts, no published ports, and memory, CPU and PID limits. Its writable analysis directory is disposable.
+
+Restart the existing dedicated container and establish its IPv4/IPv6 egress rules before opening the API tunnel:
+
+```sh
+colima start appsec-lab --activate=false
+docker --context colima-appsec-lab start appsec-lab-mobsf
+sh tools/mobsf-lab.sh forward
+```
+
+The helper verifies the internal network and basic container containment, blocks new non-loopback connections inside the MobSF network namespace, then opens an SSH forward on `127.0.0.1:8000`. Close it with `sh tools/mobsf-lab.sh close` before restarting the container and reapply the isolation by running `forward` again. The standard image health check targets the login page, which is unavailable in API-only mode; the platform checks the authenticated scans endpoint instead.
+
+Configure the server with `MOBSF_API_URL=http://127.0.0.1:8000`, the private container API key and `MOBSF_VERSION=4.7.2`. In `APPSEC_LAB_TARGETS`, set `artifact` to the relative path of an authorized APK or IPA under its registered asset directory. Restart the backend after changes. Open **Testing lab → MobSF**, select the asset, review the artifact path and authorize the scan. Use a disposable instance with an empty scan list and recreate it after interrupted analysis.
+
+The local validation used the intentionally vulnerable DIVA Android fixture already stored at `data/lab-fixture/artifacts/mobsf-test.apk` (SHA-256 `5cefc51fce9bd760b92ab2340477f4dda84b4ae0c5d04a8c9493e4fe34fab7c5`). MobSF 4.7.2 completed static analysis and returned 15 scorecard observations, including 14 reported findings (5 high, 7 medium, 1 info, 1 unclassified hotspot) and 1 secure observation. The adapter removed the uploaded copy after the run. The APK was never installed or executed.
+
+
+### Local iOS IPA validation
+
+Create a self-owned iOS device fixture using the locally installed Xcode iPhoneOS SDK. The script compiles an ARM64 UIKit application, adds a deliberately permissive App Transport Security setting for static detection, ad-hoc signs it and packages a real IPA. No provisioning profile, developer-account credential, external download or app execution is required.
+
+```sh
+sh tools/mobsf-ios-fixture.sh
+```
+
+The generated artifact is `data/lab-ios-fixture/artifacts/mobsf-test.ipa`. Add the canonical `data/lab-ios-fixture` directory to `APPROVED_PROJECT_ROOTS` and a separate `APPSEC_LAB_TARGETS` entry with `artifact` set to `artifacts/mobsf-test.ipa`, retaining existing entries. Register the new asset, start the isolated MobSF service using the previous section, restart the backend after configuration changes, then select **Testing lab → MobSF → AppSec iOS test fixture** and authorize the scan.
+
+The actual validation with MobSF 4.7.2 and the Xcode 26.6 toolchain completed with three static scorecard observations: one high network observation, one medium Mach-O observation and one secure observation. The adapter removed the uploaded IPA after analysis; the saved AppSec report remained available. The device binary is a disposable static-analysis fixture with an ad-hoc signature, without a provisioning profile for device installation.
+
+### Restricted MobSF Android dynamic testing
+
+The optional `mobsf-dynamic` mode executes one exact, SHA-256-pinned Android APK and one approved existing activity in a disposable, independently isolated Android runtime. Configure `MOBSF_DYNAMIC_DEVICE` to the exact device identifier listed by the dedicated MobSF ADB server and set `MOBSF_DYNAMIC_ISOLATED=true` only after independently validating network isolation. The adapter verifies MobSF version, a single online emulator (Android API 23–30), an empty analysis database and no third-party device apps. It requires separate execution consent and validates the package and activity against the static preparation result. It runs only fixed MobSF APIs, verifies the app process, gathers the dynamic report and collects only aggregate runtime observations. It stops the analysis, removes the approved app from the disposable emulator and deletes the uploaded copy. Raw logcat, private file paths, screenshots and captured traffic are kept out of the platform database. On interruption, disconnect and recreate the disposable emulator and MobSF service before retrying. TLS active attacks and unrestricted ADB, Frida or shell commands are not exposed.
+
+Use the official Android SDK command-line tools, Android Emulator, platform tools and the ARM64 AOSP Android 11 (API 30) system image. The operator must install them into `~/.local/share/appsec-android/android-sdk` before running `sh tools/android-lab.sh create` and `sh tools/android-lab.sh start`. The dedicated Android AVD and ADB key live under `~/.local/share/appsec-android/android-user`. Set the absolute `APPSEC_ANDROID_LAB_ROOT` environment variable before launching the helper if the lab is stored elsewhere. The macOS launcher is limited to the dedicated AVD and loopback ports; it applies a process-level outbound network restriction. Keep `start` and `bridge` running in separate terminals until the test finishes. Use the fixed commands below after the AVD boots:
+
+```sh
+sh tools/android-lab.sh bridge
+# In another terminal:
+sh tools/android-lab.sh connect
+sh tools/android-lab.sh verify
+sh tools/android-lab.sh prepare-frida
+```
+
+The local validation used Android Emulator 37.3.10, platform-tools 37.0.3, the AOSP Android 11 ARM64 image, MobSF 4.7.2 and Frida 17.23.3. The `prepare-frida` helper requires the verified official Frida binary at `~/.local/share/appsec-android/frida/frida-server-17.23.3-android-arm64` with SHA-256 `8887fb3dc84222416e2cdde706a10037c920df01d7858025168739d926c2fe17`. It verifies device isolation before preparing the guest with MobSF's own routines. On this AVD, Frida aborts when started with default preload optimization; the helper starts it with `--disable-preload` on guest loopback. The original verified release is available at [Frida 17.23.3](https://github.com/frida/frida/releases/tag/17.23.3). The app and MobSF container retain their outbound firewall rules. After each test, use `disconnect`, stop the foreground bridge if it remains running, and use `stop` to shut down the disposable AVD. The next `start` wipes its data. The platform itself never downloads an emulator or executes arbitrary commands.
+
+In the approved lab asset's `APPSEC_LAB_TARGETS` entry, retain the existing relative `artifact` APK path and add `dynamicAndroid` with its exact `sha256`, `packageName`, and fully qualified `activity`. Restart the backend and select **Testing lab → MobSF Dynamic**. A completed dynamic report shows runtime counts separately from static findings. This initial bounded test observes execution and does not infer a vulnerability from the presence of files or URLs. A missing or unreachable emulator leaves the scanner unavailable.
+
+
+The real DIVA validation (scan `bfe4b68f-9ddb-4785-a802-343e154a360a`) completed via MobSF 4.7.2 in the verified emulator. The fixed activity launch and process check observed one running application process, 11 URL references and one SQLite database file in the dynamic report. MobSF logged an activity screenshot capture but returned no indexed screenshot for this single-activity session. The scanner records zero classified vulnerability findings for this narrow execution test. The app was stopped and uninstalled, the uploaded copy was deleted, and the empty MobSF scan list was verified. The two failed preparation attempts remain in history with failure status.
+
+### Vulnerability management and CVE monitor
+
+The Vulnerabilities workspace groups recorded static findings by asset, branch, scanner and fingerprint. Human remediation status, priority, assignee and notes persist independently of scanner review and AI assessments. Lab findings are scoped to each scan. A comparable retest can show that a fingerprint was not observed, while failed, partial or version-incompatible retests are inconclusive. Human review is required to resolve an issue. Deleting a scan removes its observations from the inventory; project-level workflow metadata can be reused if the same fingerprint reappears.
+
+CVE monitor groups actual CVE identifiers from dependency scanner output (including OSV aliases), with links to evidence, latest attempt and last successful coverage. Select an authorized asset to prepare a new OSV-Scanner or npm audit run. The standard scan form requires explicit network consent and, for GitHub, separate fetch consent. Refreshes are on demand and use the registered source and existing scanner restrictions. Advisory results reflect the last recorded scan and are not a live feed. Apply database migration `0005` when upgrading an existing installation (`npm run db:migrate`).
+
+#### Advanced vulnerability management (8.1)
+
+Manage remediation status, priority, assignee, due date and reason in the finding inventory. Workflow changes are recorded with previous and current values, including reopening resolved findings. Accepting risk requires a reason. Bulk updates (up to 50 selected findings) are atomic, validate the selected identities and detect conflicting edits. Asset criticality and available scanner-reported CVSS contribute to a transparent suggested priority; the human-assigned priority is independent. A due date becomes overdue after the selected local calendar day for open/in-progress findings.
+
+The scanner timeline shows recorded attempts in the same project/branch/scanner scope, including failures and comparable absence, and counts reappearances after comparable absence. A resolved finding still observed by a scanner is flagged for human review and can be reopened explicitly. Lab artifacts retain individual scan scope. Deleting a scan removes its observations from the timeline; human workflow history remains associated with the tracked fingerprint. Existing workflow records are imported as an initial snapshot by migration `0006`. No external requests are added to the management endpoints; preparing a retest uses the existing authorized scan form and consent checks.
+
+#### Scheduled CVE monitoring (8.2)
+
+The CVE monitor can run OSV-Scanner on a registered asset every 6 hours, 24 hours or 7 days. Enabling or changing a schedule requires explicit recurring consent for dependency metadata transmission and, for GitHub, a separate consent for isolated fetches of the exact selected branch. The first run is due immediately. The local backend checks due schedules every 15 seconds, uses the existing scan queue, and runs at most one scheduled check at a time when the queue is idle. Missed intervals are coalesced after restart and pauses cancel in-progress scheduled checks. Reauthorization is performed for every check, and revoked source authorization disables the schedule. The local backend must be running; no OS job, external service, or wake-from-sleep task is installed.
+
+The starting baseline includes CVEs already recorded by successful OSV checks within the same asset/branch. New scanner-reported CVE and package-name pairs generate durable local inbox alerts, including first detections when no baseline exists. Repeated observations, package version changes for a previously seen CVE/package pair, failed checks and incomplete checks do not generate duplicate alerts. The scanner records still show individual versions and evidence. The inbox and top-bar bell display unread alerts, which can be marked read. Alert history retains only validated advisory and dependency metadata. Deleting the scan removes its evidence link while preserving the monitoring record and deduplication history. Migration `0007` adds schedules, run history and observations; existing projects have no schedules enabled by default.

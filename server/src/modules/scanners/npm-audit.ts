@@ -4,7 +4,7 @@ import { packageName, packageVersion } from '../projects/source.js';
 import type { findings } from '../../db/schema/index.js';
 
 const severity = z.enum(['info', 'low', 'moderate', 'high', 'critical']);
-const advisory = z.object({ source: z.number().int().positive(), name: packageName, severity, cwe: z.array(z.string().regex(/^CWE-\d{1,8}$/)).optional(), url: z.string().optional() });
+const advisory = z.object({ source: z.number().int().positive(), name: packageName, severity, cwe: z.array(z.string().regex(/^CWE-\d{1,8}$/)).optional(), url: z.string().optional(), cvss: z.object({ score: z.unknown().optional(), vectorString: z.unknown().optional() }).nullish() });
 const vulnerability = z.object({ name: packageName, severity, via: z.array(z.union([packageName, advisory])).min(1), nodes: z.array(z.string()).min(1) });
 const report = z.object({
   auditReportVersion: z.literal(2),
@@ -39,6 +39,8 @@ export function normalizeAudit(stdout: string, code: number, packages: Record<st
         result.set(fingerprint, {
           id: randomUUID(), scannerRunId, ruleId, fingerprint, category: 'sca', originalSeverity,
           severity: originalSeverity === 'moderate' ? 'medium' : originalSeverity,
+          cvssScore: typeof via === 'string' ? null : z.number().min(0).max(10).safeParse(via.cvss?.score).data ?? null,
+          cvssVector: typeof via === 'string' ? null : z.string().max(200).regex(/^(?:CVSS:[234]\.\d\/)?(?:[A-Z]{1,4}:[A-Z0-9]{1,6}\/)*[A-Z]{1,4}:[A-Z0-9]{1,6}$/).safeParse(via.cvss?.vectorString).data ?? null,
           title: `Known dependency vulnerability: ${name}`,
           description: typeof via === 'string' ? `npm audit reports a dependency on vulnerable package ${via}.` : `npm audit advisory ${via.source} affects this dependency.`,
           packageName: name, packageVersion: pkg.version, identifiers, relativePath: node, confidence: 'scanner-reported',

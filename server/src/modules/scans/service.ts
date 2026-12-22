@@ -1,19 +1,22 @@
 import { randomUUID } from 'node:crypto';
-import { eq, inArray, desc } from 'drizzle-orm';
+import { eq, inArray, desc, sql } from 'drizzle-orm';
 import type { AppDatabase } from '../../db/client.js';
-import { projects, scans, scannerRuns, findings } from '../../db/schema/index.js';
+import { projects, scans, scannerRuns, findings, aiActions, memoryEntries, deletedScanAiUsage, cveMonitorRuns, cveSchedules } from '../../db/schema/index.js';
 import type { Config } from '../../config/index.js';
-import { InputError, approvedProject } from '../projects/source.js';
+import { InputError } from '../projects/source.js';
+import { authorizeSource, withScanSource } from '../projects/source-manager.js';
 import { auditProject, ScannerError } from '../scanners/runner.js';
 import { normalizeAudit } from '../scanners/npm-audit.js';
 import { runLocalScanner } from '../scanners/local-runner.js';
+import { isLabScanner } from '@appsec/shared';
 import type { ScannerId } from '@appsec/shared';
+import { labTarget, runLabScanner } from '../lab/runner.js';
 
 export class ScanService {
   private active = new Map<string, AbortController>();
   private pending: string[] = [];
   private stopped = false;
-  constructor(private database: AppDatabase, private config: Config, private audit = auditProject, private local = runLocalScanner) {}
+  constructor(private database: AppDatabase, private config: Config, private audit = auditProject, private local = runLocalScanner, private source = withScanSource, private lab = runLabScanner) {}
 
   recover() {
     const now = new Date().toISOString();
@@ -33,16 +36,34 @@ export class ScanService {
     const runIds = this.get(id).runs.map(run => run.id);
     return runIds.length ? this.database.db.select().from(findings).where(inArray(findings.scannerRunId, runIds)).all() : [];
   }
-  async start(projectId: string, selected: ScannerId[] = ['npm-audit']) {
+  async start(projectId: string, selected: ScannerId[] = ['npm-audit'], branch?: string, githubConsent = false, labConsent = false, activeConsent = false, monitorRunId?: string) {
     if (this.stopped || this.pending.length >= 20) throw new InputError('BUSY', 'Scan queue is full or shutting down', 503);
     const project = this.database.db.select().from(projects).where(eq(projects.id, projectId)).get();
     if (!project) throw new InputError('NOT_FOUND', 'Project not found', 404);
-    await approvedProject(project.sourceReference, this.config.approvedRoots);
+    const lab = selected.find(isLabScanner);
+    if (lab) {
+      if (!labConsent || selected.length !== 1 || project.sourceType !== 'local' || branch !== undefined || githubConsent) {
+        throw new InputError('LAB_CONSENT', 'Select one isolated lab scanner on an authorized local project and explicitly approve the run', 403);
+      }
+      if ((lab === 'zap-active' || lab === 'mobsf-dynamic') && !activeConsent) throw new InputError('LAB_CONSENT', 'Active testing requires separate explicit consent', 403);
+      labTarget(this.config, project.sourceReference, lab);
+    }
+    const sourceBranch = await authorizeSource(project, this.config, branch, githubConsent);
     if (this.stopped || this.pending.length >= 20) throw new InputError('BUSY', 'Scan queue is full or shutting down', 503);
     const id = randomUUID();
     this.database.db.transaction(tx => {
-      tx.insert(scans).values({ id, projectId, mode: 'static', status: 'queued', selectedScanners: selected, createdAt: new Date().toISOString() }).run();
+      if (monitorRunId) {
+        const monitor = tx.select().from(cveMonitorRuns).where(eq(cveMonitorRuns.id, monitorRunId)).get();
+        const schedule = monitor && tx.select().from(cveSchedules).where(eq(cveSchedules.id, monitor.scheduleId)).get();
+        if (!monitor || monitor.status !== 'starting' || !schedule?.enabled || schedule.consentAt !== monitor.consentAt || schedule.projectId !== projectId ||
+            schedule.branch !== (sourceBranch ?? '') || schedule.sourceReference !== project.sourceReference || schedule.githubConsent !== githubConsent ||
+            selected.length !== 1 || selected[0] !== 'osv-scanner' || labConsent || activeConsent) {
+          throw new InputError('MONITOR_CONSENT', 'Monitoring authorization is no longer valid', 403);
+        }
+      }
+      tx.insert(scans).values({ id, projectId, mode: lab ?? 'static', status: 'queued', selectedScanners: selected, sourceBranch, createdAt: new Date().toISOString() }).run();
       for (const scannerId of selected) tx.insert(scannerRuns).values({ id: randomUUID(), scanId: id, scannerId, status: 'queued' }).run();
+      if (monitorRunId) tx.update(cveMonitorRuns).set({ scanId: id, status: 'queued' }).where(eq(cveMonitorRuns.id, monitorRunId)).run();
     });
     this.pending.push(id);
     this.pump();
@@ -60,12 +81,27 @@ export class ScanService {
     });
   }
   private async run(id: string, signal: AbortSignal) {
-    const runs = this.get(id).runs;
-    const project = this.database.db.select().from(projects).where(eq(projects.id, this.get(id).projectId)).get()!;
+    const scan = this.get(id);
+    const project = this.database.db.select().from(projects).where(eq(projects.id, scan.projectId)).get()!;
     const startedAt = new Date().toISOString();
     this.database.db.transaction(tx => {
       tx.update(scans).set({ status: 'running', startedAt }).where(eq(scans.id, id)).run();
     });
+    try {
+      const failed = await this.source(project, this.config, scan.sourceBranch, signal, async (root, revision) => {
+        this.database.db.update(scans).set({ sourceRevision: revision }).where(eq(scans.id, id)).run();
+        return this.runScanners(id, root, { ...this.config, approvedRoots: [root] }, signal);
+      });
+      if (signal.aborted) this.finish(id, 'cancelled', null);
+      else this.database.db.update(scans).set({ status: failed ? 'failed' : 'completed', finishedAt: new Date().toISOString() }).where(eq(scans.id, id)).run();
+    } catch (error) {
+      const safeError = error instanceof InputError ? error.message : 'Source preparation or cleanup failed';
+      this.database.db.update(scans).set({ sourceError: signal.aborted ? null : safeError }).where(eq(scans.id, id)).run();
+      this.finish(id, signal.aborted ? 'cancelled' : 'failed', signal.aborted ? null : safeError);
+    }
+  }
+  private async runScanners(id: string, root: string, config: Config, signal: AbortSignal) {
+    const runs = this.get(id).runs;
     let failed = false;
     for (const run of runs) {
       if (signal.aborted) break;
@@ -75,11 +111,13 @@ export class ScanService {
           this.database.db.update(scannerRuns).set({ version }).where(eq(scannerRuns.id, run.id)).run();
         };
         let normalized;
-        if (run.scannerId === 'npm-audit') {
-          const output = await this.audit(project.sourceReference, this.config.approvedRoots, this.config.npmCliPath, signal, onVersion);
+        if (isLabScanner(run.scannerId)) {
+          normalized = await this.lab(run.scannerId, root, config, run.id, signal, onVersion);
+        } else if (run.scannerId === 'npm-audit') {
+          const output = await this.audit(root, config.approvedRoots, config.npmCliPath, signal, onVersion);
           normalized = normalizeAudit(output.stdout, output.code, output.packages, run.id);
-        } else if (run.scannerId === 'semgrep' || run.scannerId === 'gitleaks') {
-          normalized = await this.local(run.scannerId, project.sourceReference, this.config, run.id, signal, onVersion);
+        } else if (run.scannerId === 'semgrep' || run.scannerId === 'gitleaks' || run.scannerId === 'osv-scanner' || run.scannerId === 'trivy-config') {
+          normalized = await this.local(run.scannerId, root, config, run.id, signal, onVersion);
         } else {
           throw new InputError('SCANNER_UNAVAILABLE', 'Unknown scanner');
         }
@@ -92,14 +130,11 @@ export class ScanService {
       } catch (error) {
         failed = true;
         const safeError = error instanceof InputError || error instanceof ScannerError ? error.message : 'Scanner failed or returned invalid output';
-        this.database.db.update(scannerRuns).set({ status: signal.aborted ? 'cancelled' : 'failed', safeError: signal.aborted ? null : safeError, finishedAt: new Date().toISOString() }).where(eq(scannerRuns.id, run.id)).run();
+        const status = signal.aborted ? 'cancelled' : error instanceof InputError && error.code === 'SCANNER_INCOMPATIBLE' ? 'skipped' : 'failed';
+        this.database.db.update(scannerRuns).set({ status, safeError: signal.aborted ? null : safeError, finishedAt: new Date().toISOString() }).where(eq(scannerRuns.id, run.id)).run();
       }
     }
-    if (signal.aborted) {
-      this.finish(id, 'cancelled', null);
-      return;
-    }
-    this.database.db.update(scans).set({ status: failed ? 'failed' : 'completed', finishedAt: new Date().toISOString() }).where(eq(scans.id, id)).run();
+    return failed;
   }
   private finish(id: string, status: 'failed' | 'cancelled', safeError: string | null) {
     const finishedAt = new Date().toISOString();
@@ -117,6 +152,49 @@ export class ScanService {
       this.finish(id, 'cancelled', null);
     } else if (scan.status === 'running') this.active.get(id)?.abort();
     return this.get(id);
+  }
+  remove(id: string) {
+    // Deletion and accounting changes are atomic, including the terminal-state check.
+    return this.database.db.transaction(tx => {
+      const scan = tx.select().from(scans).where(eq(scans.id, id)).get();
+      if (!scan) throw new InputError('NOT_FOUND', 'Scan not found', 404);
+      if (['queued', 'running'].includes(scan.status) || this.active.has(id)) {
+        throw new InputError('SCAN_ACTIVE', 'Cancel the scan and wait for it to finish before deleting it', 409);
+      }
+      const monitoring = tx.select().from(cveMonitorRuns).where(eq(cveMonitorRuns.scanId, id)).get();
+      if (monitoring && ['starting', 'queued', 'running'].includes(monitoring.status)) throw new InputError('MONITOR_PENDING', 'Wait for monitoring results to be recorded before deleting', 409);
+      const actions = tx.select().from(aiActions).where(eq(aiActions.scanId, id)).all();
+      if (actions.some(action => action.status === 'running')) {
+        throw new InputError('AI_BUSY', 'Wait for the AI analysis to finish before deleting the scan', 409);
+      }
+      for (const action of actions) {
+        if (!action.approvedAt) continue;
+        const usage = {
+          day: action.approvedAt.slice(0, 10), provider: action.provider, model: action.model,
+          actualInput: action.inputTokens ?? 0, actualOutput: action.outputTokens ?? 0,
+          chargedTokens: (action.inputTokens ?? action.estimatedInputTokens) + (action.outputTokens ?? action.maxOutputTokens),
+          costMicros: action.estimatedCostMicros ?? action.reservedCostMicros,
+          unknownCalls: action.inputTokens === null || action.outputTokens === null ? 1 : 0,
+        };
+        tx.insert(deletedScanAiUsage).values(usage).onConflictDoUpdate({
+          target: [deletedScanAiUsage.day, deletedScanAiUsage.provider, deletedScanAiUsage.model],
+          set: {
+            actualInput: sql`${deletedScanAiUsage.actualInput} + ${usage.actualInput}`,
+            actualOutput: sql`${deletedScanAiUsage.actualOutput} + ${usage.actualOutput}`,
+            chargedTokens: sql`${deletedScanAiUsage.chargedTokens} + ${usage.chargedTokens}`,
+            costMicros: sql`${deletedScanAiUsage.costMicros} + ${usage.costMicros}`,
+            unknownCalls: sql`${deletedScanAiUsage.unknownCalls} + ${usage.unknownCalls}`,
+          },
+        }).run();
+      }
+      tx.delete(memoryEntries).where(eq(memoryEntries.scanId, id)).run();
+      tx.delete(aiActions).where(eq(aiActions.scanId, id)).run();
+      const runs = tx.select({ id: scannerRuns.id }).from(scannerRuns).where(eq(scannerRuns.scanId, id));
+      tx.delete(findings).where(inArray(findings.scannerRunId, runs)).run();
+      tx.delete(scannerRuns).where(eq(scannerRuns.scanId, id)).run();
+      tx.delete(scans).where(eq(scans.id, id)).run();
+      return { id };
+    });
   }
   async shutdown() {
     this.stopped = true;

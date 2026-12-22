@@ -1,0 +1,13 @@
+{
+  "results": [{
+    "source": { "path": "package-lock.json", "type": "lockfile" },
+    "packages": [{
+      "package": { "name": "lodash", "version": "4.17.20", "ecosystem": "npm" },
+      "vulnerabilities": [
+        { "id": "GHSA-abcd-efgh-ijkl", "aliases": ["CVE-2024-12345"], "database_specific": { "severity": "HIGH" }, "details": "SYNTHETIC_SECRET_MARKER" },
+        { "id": "CVE-2024-12345", "aliases": ["GHSA-abcd-efgh-ijkl"], "severity": [{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}] }
+      ],
+      "groups": [{"ids": ["GHSA-abcd-efgh-ijkl", "CVE-2024-12345"]}]
+    }]
+  }]
+}

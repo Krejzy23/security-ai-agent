@@ -1,4 +1,9 @@
 import { z } from 'zod';
+export * from './ai.js';
+export * from './memory.js';
+export * from './report.js';
+export * from './vulnerability.js';
+export * from './cve-monitor.js';
 
 export const healthResponseSchema = z.object({
   data: z.object({
@@ -14,30 +19,63 @@ export const errorResponseSchema = z.object({
 export type HealthResponse = z.infer<typeof healthResponseSchema>;
 export type ErrorResponse = z.infer<typeof errorResponseSchema>;
 
-export const registerProjectSchema = z.object({
+export const githubRepositorySchema = z.string().max(140).regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9_.-]{1,100}$/).refine(value => {
+  const repository = value.split('/')[1];
+  return repository !== '.' && repository !== '..' && !repository?.toLowerCase().endsWith('.git');
+}).transform(value => value.toLowerCase());
+export const githubBranchSchema = z.string().min(1).max(200).regex(/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/).refine(value =>
+  !value.includes('..') && !value.includes('//') && !value.endsWith('.') && !value.endsWith('/') &&
+  value.split('/').every(part => !part.startsWith('.') && !part.endsWith('.lock')));
+const localRegistrationSchema = z.object({
   name: z.string().trim().min(1).max(100),
   path: z.string().min(1).max(4096),
+  sourceType: z.literal('local').optional(),
   authorized: z.literal(true),
 }).strict();
-export const scannerIdSchema = z.enum(['npm-audit', 'semgrep', 'gitleaks']);
+const githubRegistrationSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  sourceType: z.literal('github'),
+  repository: githubRepositorySchema,
+  branch: githubBranchSchema,
+  authorized: z.literal(true),
+}).strict();
+export const registerProjectSchema = z.union([localRegistrationSchema, githubRegistrationSchema]);
+export const scannerIdSchema = z.enum(['npm-audit', 'semgrep', 'gitleaks', 'osv-scanner', 'trivy-config', 'zap-passive', 'zap-crawl', 'zap-active', 'expo-doctor', 'mobsf-static', 'mobsf-dynamic']);
 export type ScannerId = z.infer<typeof scannerIdSchema>;
+export const labScannerIds = ['zap-passive', 'zap-crawl', 'zap-active', 'expo-doctor', 'mobsf-static', 'mobsf-dynamic'] as const;
+export type LabScannerId = typeof labScannerIds[number];
+export function isLabScanner(id: string): id is LabScannerId {
+  return (labScannerIds as readonly string[]).includes(id);
+}
 export const startScanSchema = z.object({
   projectId: z.uuid(),
-  scanners: z.array(scannerIdSchema).min(1).max(3).refine(ids => new Set(ids).size === ids.length).default(['npm-audit']),
+  scanners: z.array(scannerIdSchema).min(1).max(5).refine(ids => new Set(ids).size === ids.length).default(['npm-audit']),
   networkConsent: z.boolean().default(false),
-}).strict().refine(value => !value.scanners.includes('npm-audit') || value.networkConsent);
+  githubConsent: z.boolean().default(false),
+  labConsent: z.boolean().default(false),
+  activeConsent: z.boolean().default(false),
+  branch: githubBranchSchema.optional(),
+}).strict().refine(value => !value.scanners.some(id => id === 'npm-audit' || id === 'osv-scanner') || value.networkConsent).refine(value => !value.scanners.some(isLabScanner) || (value.scanners.length === 1 && value.labConsent && !value.branch && !value.githubConsent)).refine(value => !value.scanners.some(id => id === 'zap-active' || id === 'mobsf-dynamic') || value.activeConsent);
 export const projectSchema = z.object({
   id: z.string(), name: z.string(), sourceReference: z.string(),
+  sourceType: z.enum(['local', 'github']),
+  defaultBranch: z.string().nullable(),
+  lab: z.object({ zapUrl: z.string().optional(), zapCrawlUrls: z.array(z.string()).optional(), zapActiveUrl: z.string().optional(), artifact: z.string().optional(), dynamicAndroid: z.object({ sha256: z.string(), packageName: z.string(), activity: z.string() }).optional(), expo: z.boolean().optional() }).optional(),
 });
 export const scanSchema = z.object({
   id: z.string(), projectId: z.string(), status: z.enum(['queued', 'running', 'completed', 'failed', 'cancelled']),
   createdAt: z.string(),
+  mode: z.string().default('static'),
+  sourceBranch: z.string().nullable(),
+  sourceRevision: z.string().nullable(),
+  sourceError: z.string().nullable(),
 });
 export const scanDetailSchema = scanSchema.extend({
-  runs: z.array(z.object({ scannerId: z.string(), status: z.string(), version: z.string().nullable(), safeError: z.string().nullable(), summary: z.record(z.string(), z.number()).nullable() })),
+  runs: z.array(z.object({ id: z.string(), scannerId: z.string(), status: z.string(), version: z.string().nullable(), safeError: z.string().nullable(), summary: z.record(z.string(), z.number()).nullable() })),
 });
 export const findingSchema = z.object({
   id: z.string(), title: z.string(), description: z.string(), severity: z.string(), ruleId: z.string(),
   packageName: z.string().nullable(), packageVersion: z.string().nullable(), relativePath: z.string().nullable(), identifiers: z.array(z.string()),
-  line: z.number().nullable(), category: z.string(), scannerRunId: z.string(), redactedEvidence: z.string().nullable(),
+  line: z.number().nullable(), category: z.string(), originalSeverity: z.string().nullable(), confidence: z.string().nullable(), fingerprint: z.string(), scannerRunId: z.string(), redactedEvidence: z.string().nullable(),
+  reviewStatus: z.enum(['unreviewed', 'confirmed', 'false_positive']),
 });

@@ -1,0 +1,145 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { request } from 'node:http';
+import { eq } from 'drizzle-orm';
+import { reportSummarySchema } from '@appsec/shared';
+import pino from 'pino';
+import { openDatabase } from '../src/db/client.js';
+import type { AppDatabase } from '../src/db/client.js';
+import { applyMigrations } from '../src/db/migration.js';
+import { projects, scans, scannerRuns, findings } from '../src/db/schema/index.js';
+import { parseConfig } from '../src/config/index.js';
+import { ReportService, renderMarkdown } from '../src/modules/reports/service.js';
+import { createApp } from '../src/app.js';
+
+describe('scan reporting', () => {
+  let database: AppDatabase;
+  let service: ReportService;
+  let project: string;
+  const config = parseConfig({ OPENAI_API_KEY: 'synthetic-server-key' });
+  beforeEach(() => {
+    database = openDatabase(':memory:');
+    applyMigrations(database);
+    service = new ReportService(database, config);
+    project = randomUUID();
+    database.db.insert(projects).values({ id: project, name: '<img src=x onerror=alert(1)>', sourceType: 'local', sourceReference: '/private/secret/project', createdAt: '2026-01-01', updatedAt: '2026-01-01' }).run();
+  });
+  afterEach(() => database.close());
+  function scan(date: string, status: 'completed' | 'failed' | 'running' = 'completed', branch: string | null = null, selectedScanners = ['npm-audit', 'semgrep']) {
+    const id = randomUUID();
+    database.db.insert(scans).values({ id, projectId: project, mode: 'static', status, selectedScanners, sourceBranch: branch, createdAt: date }).run();
+    return id;
+  }
+  function run(scanId: string, scannerId: string, version: string, status: 'completed' | 'failed' = 'completed') {
+    const id = randomUUID();
+    database.db.insert(scannerRuns).values({ id, scanId, scannerId, version, status, safeError: status === 'failed' ? 'Scanner failed' : null }).run();
+    return id;
+  }
+  function finding(runId: string, fingerprint: string, title = 'Fixture vulnerability') {
+    database.db.insert(findings).values({ id: randomUUID(), scannerRunId: runId, fingerprint, ruleId: 'fixture-rule', category: 'sca', severity: 'high', originalSeverity: 'HIGH', title,
+      description: 'Untrusted [text](https://bad.invalid) and synthetic-server-key', relativePath: '/private/sensitive.js', redactedEvidence: 'SYNTHETIC_RAW_SECRET', reviewStatus: 'confirmed', identifiers: [] }).run();
+  }
+  it('compares only matching completed scanner versions within project and branch', () => {
+    const before = scan('2026-01-01');
+    const after = scan('2026-01-02', 'failed');
+    const old = run(before, 'npm-audit', '10.9.8');
+    finding(old, 'unchanged');
+    finding(old, 'missing');
+    finding(run(before, 'semgrep', '1.190.0'), 'never-claim-fixed');
+    const current = run(after, 'npm-audit', '10.9.8');
+    finding(current, 'unchanged');
+    finding(current, 'new');
+    run(after, 'semgrep', '1.190.0', 'failed');
+    const report = service.build(after);
+    expect(report.complete).toBe(false);
+    expect(report.counts).toMatchObject({ total: 2, severity: { high: 2 }, review: { confirmed: 2 } });
+    expect(report.comparison).toMatchObject({ previousScanId: before, comparableScanners: ['npm-audit'], excludedScanners: ['semgrep'], newCount: 1, unchangedCount: 1, notObservedCount: 1 });
+    expect(JSON.stringify(report.comparison)).not.toContain('never-claim-fixed');
+  });
+  it('excludes changed versions and different branches', () => {
+    const before = scan('2026-01-01');
+    finding(run(before, 'npm-audit', '10.9.8'), 'old');
+    const unrelated = scan('2026-01-02', 'completed', 'feature');
+    finding(run(unrelated, 'npm-audit', '10.9.8'), 'unrelated');
+    const after = scan('2026-01-03');
+    finding(run(after, 'npm-audit', '11.0.0'), 'new');
+    const report = service.build(after);
+    expect(report.comparison).toMatchObject({ previousScanId: before, comparableScanners: [], newCount: 0, notObservedCount: 0 });
+  });
+  it('excludes changed IaC adapter scopes and incomplete checks from comparison', () => {
+    const before = scan('2026-01-01', 'completed', null, ['trivy-config']);
+    const old = run(before, 'trivy-config', '0.77.0');
+    finding(old, 'older-scope');
+    const after = scan('2026-01-02', 'completed', null, ['trivy-config']);
+    const current = run(after, 'trivy-config', '0.77.0');
+    database.db.update(scannerRuns).set({ summary: { adapterRevision: 2, checked: 4, exceptions: 1 } }).where(eq(scannerRuns.id, current)).run();
+    finding(current, 'retained-finding');
+    const report = service.build(after);
+    expect(report.complete).toBe(false);
+    expect(report.counts.total).toBe(1);
+    expect(report.comparison).toMatchObject({ comparableScanners: [], excludedScanners: ['trivy-config'], notObservedCount: 0 });
+    database.db.update(scannerRuns).set({ summary: { adapterRevision: 2, checked: 4, exceptions: 0 } }).where(eq(scannerRuns.id, current)).run();
+    expect(service.build(after).complete).toBe(true);
+    expect(service.build(after).comparison?.comparableScanners).toEqual([]);
+    database.db.update(scannerRuns).set({ summary: { adapterRevision: 2, checked: 4, exceptions: 0 } }).where(eq(scannerRuns.id, old)).run();
+    expect(service.build(after).comparison?.newFindings[0]).toMatchObject({ scannerId: 'trivy-config', fingerprint: 'retained-finding', findingId: expect.any(String) });
+  });
+  it('exports safe JSON and Markdown without raw evidence, local path or stored credentials', () => {
+    const id = scan('2026-01-01');
+    const actual = run(id, 'npm-audit', '10.9.8');
+    run(id, 'semgrep', '1.190.0');
+    database.db.update(scannerRuns).set({ summary: { total: 17 } }).where(eq(scannerRuns.id, actual)).run();
+    finding(actual, 'fingerprint', '<script>alert(1)</script> | ![img](https://bad.invalid)');
+    const report = service.build(id);
+    const json = JSON.stringify(report);
+    const markdown = renderMarkdown(report);
+    expect(report.complete).toBe(true);
+    expect(report.findings[0]?.evidence).toBe('[REDACTED]');
+    expect(report.scannerRuns.find(item => item.id === actual)).toMatchObject({ findingCount: 1, summary: { total: 17 } });
+    for (const output of [json, markdown]) {
+      expect(output).not.toContain('SYNTHETIC_RAW_SECRET');
+      expect(output).not.toContain('synthetic-server-key');
+      expect(output).not.toContain('/private/');
+    }
+    expect(markdown).not.toContain('<script>');
+    expect(markdown).not.toContain('![img]');
+    expect(markdown).toContain('## Findings');
+    expect(markdown).toContain('## Limitations');
+  });
+  it('rejects unfinished reports and enforces local authentication on exports', async () => {
+    const id = scan('2026-01-01');
+    const active = scan('2026-01-02', 'running');
+    expect(() => service.build(active)).toThrow('after the scan finishes');
+    const server = createApp(config, database, pino({ enabled: false })).listen(0, '127.0.0.1');
+    try {
+      await new Promise<void>((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing address');
+      const call = (path: string, headers: Record<string, string> = {}) => new Promise<{ status: number; text: string; headers: Record<string, unknown> }>((resolve, reject) => {
+        const req = request({ hostname: '127.0.0.1', port: address.port, path, headers: { Host: '127.0.0.1:4317', ...headers } }, res => {
+          let text = ''; res.setEncoding('utf8'); res.on('data', chunk => { text += chunk; }); res.on('end', () => resolve({ status: res.statusCode ?? 500, text, headers: res.headers }));
+        });
+        req.on('error', reject); req.end();
+      });
+      const url = `/api/scans/${id}/report/export?format=json`;
+      expect((await call(url)).status).toBe(401);
+      expect((await call(`/api/scans/${id}/report`)).status).toBe(401);
+      const session = await call('/api/session', { 'X-AppSec-Client': '1' });
+      const headers = { Authorization: `Bearer ${JSON.parse(session.text).data.token}` };
+      const json = await call(url, headers);
+      expect(json.status).toBe(200);
+      expect(json.headers['content-disposition']).toContain(`appsec-scan-${id}.json`);
+      expect(JSON.parse(json.text)).toMatchObject({ scanId: id, schemaVersion: 1 });
+      const summary = await call(`/api/scans/${id}/report`, headers);
+      expect(summary.status).toBe(200);
+      const payload = JSON.parse(summary.text).data;
+      expect(reportSummarySchema.safeParse(payload).success).toBe(true);
+      expect(payload).not.toHaveProperty('findings');
+      const markdown = await call(`/api/scans/${id}/report/export?format=markdown`, headers);
+      expect(markdown.headers['content-type']).toContain('text/markdown');
+      expect(markdown.text).toContain('# AppSec scan report');
+      expect((await call(`/api/scans/${active}/report`, headers)).status).toBe(409);
+      expect((await call(`/api/scans/${id}/report/export?format=html`, headers)).status).toBe(400);
+    } finally { if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); }
+  });
+});

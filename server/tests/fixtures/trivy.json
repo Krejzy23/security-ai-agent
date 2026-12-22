@@ -1,0 +1,12 @@
+{
+  "SchemaVersion": 2,
+  "Results": [{
+    "Target": "Dockerfile",
+    "Type": "dockerfile",
+    "MisconfSummary": { "Successes": 1, "Failures": 1 },
+    "Misconfigurations": [
+      { "ID": "DS-0002", "AVDID": "AVD-DS-0002", "Severity": "HIGH", "Status": "FAIL", "CauseMetadata": { "StartLine": 2, "EndLine": 2, "Code": "SYNTHETIC_SECRET_MARKER" }, "Description": "SYNTHETIC_SECRET_MARKER" },
+      { "ID": "DS-0010", "Severity": "LOW", "Status": "PASS" }
+    ]
+  }]
+}

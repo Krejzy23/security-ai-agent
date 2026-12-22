@@ -8,7 +8,7 @@ const maxFile = 1024 * 1024;
 const maxTotal = 64 * 1024 * 1024;
 const maxEntries = 20000;
 
-export async function sourceSnapshot(root: string, roots: string[], destination: string, signal: AbortSignal) {
+export async function sourceSnapshot(root: string, roots: string[], destination: string, signal: AbortSignal, include: (path: string) => boolean = () => true) {
   await approvedProject(root, roots);
   const paths = new Map<string, number>();
   let bytes = 0;
@@ -32,7 +32,7 @@ export async function sourceSnapshot(root: string, roots: string[], destination:
         await visit(child, depth + 1);
         continue;
       }
-      if (!entry.isFile()) { skipped++; continue; }
+      if (!entry.isFile() || !include(child)) { skipped++; continue; }
       const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const info = await handle.stat();

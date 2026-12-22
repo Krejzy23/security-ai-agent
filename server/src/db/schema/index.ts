@@ -1,16 +1,19 @@
-import { sqliteTable, text, integer, index, uniqueIndex, check } from 'drizzle-orm/sqlite-core';
+import { sqliteTable, text, integer, real, index, uniqueIndex, check } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
+import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core';
+import type { Workflow, AssetCriticality, AiAssessment, AiProviderId, AiTool } from '@appsec/shared';
 
 export const projects = sqliteTable('projects', {
   id: text('id').primaryKey(),
   name: text('name').notNull(),
-  sourceType: text('source_type', { enum: ['local'] }).notNull(),
+  sourceType: text('source_type', { enum: ['local', 'github'] }).notNull(),
   sourceReference: text('source_reference').notNull(),
+  defaultBranch: text('default_branch'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 }, (table) => [
   uniqueIndex('projects_source_idx').on(table.sourceType, table.sourceReference),
-  check('projects_source_type', sql`${table.sourceType} = 'local'`),
+  check('projects_source_type', sql`(${table.sourceType} = 'local' and ${table.defaultBranch} is null) or (${table.sourceType} = 'github' and ${table.defaultBranch} is not null)`),
 ]);
 
 export const scans = sqliteTable('scans', {
@@ -20,6 +23,8 @@ export const scans = sqliteTable('scans', {
   status: text('status', { enum: ['queued', 'running', 'completed', 'failed', 'cancelled'] }).notNull(),
   selectedScanners: text('selected_scanners', { mode: 'json' }).$type<string[]>().notNull(),
   sourceRevision: text('source_revision'),
+  sourceBranch: text('source_branch'),
+  sourceError: text('source_error'),
   createdAt: text('created_at').notNull(),
   startedAt: text('started_at'),
   finishedAt: text('finished_at'),
@@ -49,6 +54,8 @@ export const findings = sqliteTable('findings', {
   fingerprint: text('fingerprint').notNull(),
   category: text('category').notNull(),
   originalSeverity: text('original_severity'),
+  cvssScore: real('cvss_score'),
+  cvssVector: text('cvss_vector'),
   severity: text('severity', { enum: ['critical', 'high', 'medium', 'low', 'info', 'unknown'] }).notNull(),
   title: text('title').notNull(),
   description: text('description').notNull(),
@@ -66,4 +73,155 @@ export const findings = sqliteTable('findings', {
   check('findings_severity', sql`${table.severity} in ('critical','high','medium','low','info','unknown')`),
   check('findings_review_status', sql`${table.reviewStatus} in ('unreviewed','confirmed','false_positive')`),
   check('findings_line', sql`${table.line} is null or ${table.line} > 0`),
+]);
+
+export const aiActions = sqliteTable('ai_actions', {
+  id: text('id').primaryKey(),
+  scanId: text('scan_id').notNull().references(() => scans.id),
+  findingId: text('finding_id').notNull().references(() => findings.id),
+  parentId: text('parent_id').references((): AnySQLiteColumn => aiActions.id),
+  tool: text('tool').$type<AiTool>(),
+  provider: text('provider').$type<AiProviderId>().notNull(),
+  model: text('model').notNull(),
+  status: text('status', { enum: ['pending', 'running', 'completed', 'failed', 'rejected'] }).notNull(),
+  context: text('context').notNull(),
+  result: text('result', { mode: 'json' }).$type<AiAssessment>(),
+  safeError: text('safe_error'),
+  estimatedInputTokens: integer('estimated_input_tokens').notNull(),
+  maxOutputTokens: integer('max_output_tokens').notNull(),
+  reservedCostMicros: integer('reserved_cost_micros').notNull(),
+  inputRate: text('input_rate').notNull(),
+  outputRate: text('output_rate').notNull(),
+  inputTokens: integer('input_tokens'),
+  outputTokens: integer('output_tokens'),
+  estimatedCostMicros: integer('estimated_cost_micros'),
+  createdAt: text('created_at').notNull(),
+  approvedAt: text('approved_at'),
+  finishedAt: text('finished_at'),
+  memoryEntryIds: text('memory_entry_ids', { mode: 'json' }).$type<string[]>().notNull().default([]),
+}, table => [
+  index('ai_actions_scan_idx').on(table.scanId),
+  index('ai_actions_approved_idx').on(table.approvedAt),
+  uniqueIndex('ai_actions_parent_idx').on(table.parentId),
+  check('ai_actions_provider', sql`${table.provider} in ('openai','ollama')`),
+  check('ai_actions_status', sql`${table.status} in ('pending','running','completed','failed','rejected')`),
+  check('ai_actions_tool', sql`${table.tool} is null or ${table.tool} in ('scan_summary','related_findings')`),
+]);
+
+export const memoryEntries = sqliteTable('memory_entries', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => projects.id),
+  scanId: text('scan_id').references(() => scans.id),
+  findingId: text('finding_id').references(() => findings.id),
+  actionId: text('action_id').references(() => aiActions.id),
+  kind: text('kind', { enum: ['finding_review', 'ai_feedback', 'project_note', 'test_observation'] }).notNull(),
+  verdict: text('verdict', { enum: ['unreviewed', 'confirmed', 'false_positive'] }),
+  expectedPriority: text('expected_priority', { enum: ['urgent', 'high', 'normal', 'low', 'unknown'] }),
+  rating: text('rating', { enum: ['helpful', 'partial', 'incorrect'] }),
+  outcome: text('outcome', { enum: ['passed', 'failed', 'inconclusive'] }),
+  note: text('note').notNull(),
+  remembered: integer('remembered', { mode: 'boolean' }).notNull().default(false),
+  createdAt: text('created_at').notNull(),
+  revokedAt: text('revoked_at'),
+}, table => [
+  index('memory_project_idx').on(table.projectId, table.createdAt),
+  index('memory_finding_idx').on(table.findingId, table.createdAt),
+  index('memory_action_idx').on(table.actionId, table.createdAt),
+  check('memory_kind', sql`${table.kind} in ('finding_review','ai_feedback','project_note','test_observation')`),
+  check('memory_verdict', sql`${table.verdict} is null or ${table.verdict} in ('unreviewed','confirmed','false_positive')`),
+  check('memory_priority', sql`${table.expectedPriority} is null or ${table.expectedPriority} in ('urgent','high','normal','low','unknown')`),
+  check('memory_rating', sql`${table.rating} is null or ${table.rating} in ('helpful','partial','incorrect')`),
+  check('memory_outcome', sql`${table.outcome} is null or ${table.outcome} in ('passed','failed','inconclusive')`),
+  check('memory_scope', sql`(${table.kind} = 'project_note' and ${table.scanId} is null and ${table.findingId} is null and ${table.actionId} is null) or (${table.kind} in ('finding_review','test_observation') and ${table.scanId} is not null and ${table.findingId} is not null and ${table.actionId} is null) or (${table.kind} = 'ai_feedback' and ${table.scanId} is not null and ${table.findingId} is not null and ${table.actionId} is not null)`),
+]);
+
+// Aggregate usage survives scan deletion so deleting history cannot reset a daily AI budget.
+export const deletedScanAiUsage = sqliteTable('deleted_scan_ai_usage', {
+  day: text('day').notNull(),
+  provider: text('provider').$type<AiProviderId>().notNull(),
+  model: text('model').notNull(),
+  actualInput: integer('actual_input').notNull(),
+  actualOutput: integer('actual_output').notNull(),
+  chargedTokens: integer('charged_tokens').notNull(),
+  costMicros: integer('cost_micros').notNull(),
+  unknownCalls: integer('unknown_calls').notNull(),
+}, table => [uniqueIndex('deleted_scan_ai_usage_day_provider_model_idx').on(table.day, table.provider, table.model)]);
+
+export const vulnerabilityWorkflows = sqliteTable('vulnerability_workflows', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => projects.id),
+  status: text('status', { enum: ['open', 'in_progress', 'accepted_risk', 'resolved'] }).notNull(),
+  priority: text('priority', { enum: ['unset', 'urgent', 'high', 'normal', 'low'] }).notNull(),
+  assignee: text('assignee').notNull(),
+  note: text('note').notNull(),
+  dueDate: text('due_date'),
+  updatedAt: text('updated_at').notNull(),
+}, table => [
+  check('vulnerability_status', sql`${table.status} in ('open','in_progress','accepted_risk','resolved')`),
+  check('vulnerability_priority', sql`${table.priority} in ('unset','urgent','high','normal','low')`),
+]);
+
+export const vulnerabilityWorkflowEvents = sqliteTable('vulnerability_workflow_events', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  vulnerabilityId: text('vulnerability_id').notNull().references(() => vulnerabilityWorkflows.id),
+  previous: text('previous', { mode: 'json' }).$type<Workflow>(),
+  current: text('current', { mode: 'json' }).$type<Workflow>().notNull(),
+  reason: text('reason').notNull(),
+  createdAt: text('created_at').notNull(),
+}, table => [index('vulnerability_events_idx').on(table.vulnerabilityId, table.id)]);
+
+export const assetRisks = sqliteTable('asset_risks', {
+  projectId: text('project_id').primaryKey().references(() => projects.id),
+  criticality: text('criticality').$type<AssetCriticality>().notNull(),
+}, table => [check('asset_risk_criticality', sql`${table.criticality} in ('low','normal','high','critical')`)]);
+
+export const cveSchedules = sqliteTable('cve_schedules', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => projects.id),
+  // Empty branch is the canonical local-source scope and keeps uniqueness enforceable in SQLite.
+  branch: text('branch').notNull(),
+  sourceReference: text('source_reference').notNull(),
+  intervalHours: integer('interval_hours').$type<6 | 24 | 168>().notNull(),
+  enabled: integer('enabled', { mode: 'boolean' }).notNull(),
+  githubConsent: integer('github_consent', { mode: 'boolean' }).notNull(),
+  consentAt: text('consent_at').notNull(),
+  nextRunAt: text('next_run_at'),
+  createdAt: text('created_at').notNull(),
+}, table => [
+  uniqueIndex('cve_schedule_scope_idx').on(table.projectId, table.branch),
+  index('cve_schedule_due_idx').on(table.enabled, table.nextRunAt),
+  check('cve_schedule_interval', sql`${table.intervalHours} in (6,24,168)`),
+]);
+
+export const cveMonitorRuns = sqliteTable('cve_monitor_runs', {
+  id: text('id').primaryKey(),
+  scheduleId: text('schedule_id').notNull().references(() => cveSchedules.id),
+  scanId: text('scan_id').references(() => scans.id, { onDelete: 'set null' }),
+  status: text('status', { enum: ['starting','queued','running','completed','failed','cancelled'] }).notNull(),
+  consentAt: text('consent_at').notNull(),
+  startedAt: text('started_at').notNull(),
+  finishedAt: text('finished_at'),
+  cveCount: integer('cve_count'),
+  newCount: integer('new_count'),
+  error: text('error'),
+}, table => [
+  uniqueIndex('cve_run_scan_idx').on(table.scanId),
+  index('cve_run_schedule_idx').on(table.scheduleId, table.startedAt),
+  check('cve_run_status', sql`${table.status} in ('starting','queued','running','completed','failed','cancelled')`),
+]);
+
+export const cveObservations = sqliteTable('cve_observations', {
+  id: text('id').primaryKey(),
+  scheduleId: text('schedule_id').notNull().references(() => cveSchedules.id),
+  monitorRunId: text('monitor_run_id').references(() => cveMonitorRuns.id),
+  cve: text('cve').notNull(),
+  packageName: text('package_name').notNull(),
+  packageVersion: text('package_version'),
+  severity: text('severity').notNull(),
+  firstSeen: text('first_seen').notNull(),
+  alerted: integer('alerted', { mode: 'boolean' }).notNull(),
+  readAt: text('read_at'),
+}, table => [
+  uniqueIndex('cve_observation_identity_idx').on(table.scheduleId, table.cve, table.packageName),
+  index('cve_observation_alert_idx').on(table.alerted, table.readAt, table.firstSeen),
 ]);
