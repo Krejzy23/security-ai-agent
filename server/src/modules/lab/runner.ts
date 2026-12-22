@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import type { LabScannerId } from '@appsec/shared';
+import { remoteZapInputSchema, type LabScannerId, type ZapSession } from '@appsec/shared';
 import type { Config } from '../../config/index.js';
 import { approvedProject, InputError, projectSnapshot } from '../projects/source.js';
 import { inWorkspace } from '../scanners/runner.js';
@@ -60,27 +60,68 @@ async function zapVersion(service: ReturnType<typeof serviceConfig>, signal: Abo
   if (version !== service.version) throw new InputError('SCANNER_VERSION', 'ZAP version does not match the approved version');
   return version;
 }
+async function inspectZapSession(service: ReturnType<typeof serviceConfig>, signal: AbortSignal): Promise<ZapSession> {
+  const messages = z.object({ numberOfMessages: count }).parse(await zapCall(service, 'core/view/numberOfMessages', signal)).numberOfMessages;
+  const pendingPassive = z.object({ recordsToScan: count }).parse(await zapCall(service, 'pscan/view/recordsToScan', signal)).recordsToScan;
+  const scanStates = z.object({ scans: z.array(z.object({ state: z.string() })).max(1000) });
+  const active = scanStates.parse(await zapCall(service, 'ascan/view/scans', signal)).scans;
+  const spider = scanStates.parse(await zapCall(service, 'spider/view/scans', signal)).scans;
+  const ajax = z.object({ status: z.string() }).parse(await zapCall(service, 'ajaxSpider/view/status', signal));
+  const mode = z.object({ mode: z.string() }).parse(await zapCall(service, 'core/view/mode', signal)).mode;
+  const busy = pendingPassive > 0 || [...active, ...spider].some(scan => !['FINISHED', 'STOPPED'].includes(scan.state.toUpperCase())) ||
+    ajax.status.toLowerCase() !== 'stopped' || mode === 'attack';
+  return { messages, pendingPassive, busy, ready: !busy && messages === 0 && active.length === 0 && spider.length === 0 };
+}
+
+export async function zapSessionStatus(config: Config) {
+  const service = serviceConfig(config.lab.zap);
+  const signal = AbortSignal.timeout(10000);
+  await zapVersion(service, signal);
+  return inspectZapSession(service, signal);
+}
+
+export async function resetZapSession(config: Config) {
+  const service = serviceConfig(config.lab.zap);
+  const signal = AbortSignal.timeout(30000);
+  await zapVersion(service, signal);
+  const before = await inspectZapSession(service, signal);
+  if (before.busy) throw new InputError('LAB_BUSY', 'Wait for ZAP activity to finish and disable attack mode before resetting', 409);
+  if (before.ready) return before;
+  const reset = await zapCall(service, 'core/action/newSession', signal, { name: '', overwrite: 'false' });
+  if (!z.object({ Result: z.literal('OK') }).safeParse(reset).success) throw new InputError('LAB_RESET_FAILED', 'ZAP did not confirm the session reset', 502);
+  const after = await inspectZapSession(service, signal);
+  if (!after.ready) throw new InputError('LAB_RESET_FAILED', 'ZAP did not return a fresh idle session', 502);
+  return after;
+}
+async function requireRemoteImport(service: ReturnType<typeof serviceConfig>, signal: AbortSignal) {
+  const addons = z.object({ installedAddons: z.array(z.object({ id: z.string(), version: z.string() })).max(2000) })
+    .parse(await zapCall(service, 'autoupdate/view/installedAddons', signal));
+  if (!addons.installedAddons.some(addon => addon.id === 'exim' && addon.version === '0.22.0')) {
+    throw new InputError('LAB_CONFIGURATION', 'Remote ZAP requires the approved Import/Export add-on 0.22.0');
+  }
+}
+
+async function importRemoteResponse(service: ReturnType<typeof serviceConfig>, target: string, signal: AbortSignal, capture: typeof capturePublicResponse) {
+  const response = await capture(target, signal);
+  const har = responseHar(target, response);
+  const imported = await requestJson(`${service.url}/JSON/exim/action/importHar/`, 'X-ZAP-API-Key', service.key, signal,
+    new URLSearchParams({ data: har, sendRequests: 'false', maxMessages: '1' }));
+  if (!z.object({ Result: z.literal('OK') }).safeParse(imported).success) throw new Error('ZAP HAR import failed');
+}
+
 async function zapScan(config: Config, target: string, runId: string, signal: AbortSignal, onVersion: (version: string) => void, remoteCapture?: typeof capturePublicResponse) {
   const service = serviceConfig(config.lab.zap);
   onVersion(await zapVersion(service, signal));
   const messages = () => zapCall(service, 'core/view/numberOfMessages', signal).then(value => z.object({ numberOfMessages: count }).parse(value).numberOfMessages);
   const queued = () => zapCall(service, 'pscan/view/recordsToScan', signal).then(value => z.object({ recordsToScan: count }).parse(value).recordsToScan);
-  if (await messages() !== 0 || await queued() !== 0) throw new InputError('LAB_BUSY', 'Use a fresh dedicated ZAP session for each audit');
+  if (await messages() !== 0 || await queued() !== 0) throw new InputError('LAB_BUSY', 'Use a fresh dedicated ZAP session for each audit. Reset the ZAP session in Testing Lab before retrying.');
   const { scanners } = z.object({ scanners: z.array(z.object({ enabled: z.union([z.boolean(), z.enum(['true', 'false'])]) })).max(2000) }).parse(await zapCall(service, 'pscan/view/scanners', signal));
   const enabled = scanners.filter(scanner => scanner.enabled === true || scanner.enabled === 'true').length;
   const { scanOnlyInScope } = z.object({ scanOnlyInScope: z.union([z.boolean(), z.enum(['true', 'false'])]) }).parse(await zapCall(service, 'pscan/view/scanOnlyInScope', signal));
   if (!enabled || scanOnlyInScope === true || scanOnlyInScope === 'true') throw new InputError('LAB_CONFIGURATION', 'Enable passive rules and disable scope-only filtering in the dedicated ZAP session');
   if (remoteCapture) {
-    const addons = z.object({ installedAddons: z.array(z.object({ id: z.string(), version: z.string() })).max(2000) })
-      .parse(await zapCall(service, 'autoupdate/view/installedAddons', signal));
-    if (!addons.installedAddons.some(addon => addon.id === 'exim' && addon.version === '0.22.0')) {
-      throw new InputError('LAB_CONFIGURATION', 'Remote ZAP requires the approved Import/Export add-on 0.22.0');
-    }
-    const response = await remoteCapture(target, signal);
-    const har = responseHar(target, response);
-    const imported = await requestJson(`${service.url}/JSON/exim/action/importHar/`, 'X-ZAP-API-Key', service.key, signal,
-      new URLSearchParams({ data: har, sendRequests: 'false', maxMessages: '1' }));
-    if (!z.object({ Result: z.literal('OK') }).safeParse(imported).success) throw new Error('ZAP HAR import failed');
+    await requireRemoteImport(service, signal);
+    await importRemoteResponse(service, target, signal, remoteCapture);
   } else {
     // One exact URL; no spider, active scan, redirects, or user-supplied request payload.
     const accessed = await zapCall(service, 'core/action/accessUrl', signal, { url: target, followRedirects: 'false' });
@@ -101,6 +142,22 @@ async function zapScan(config: Config, target: string, runId: string, signal: Ab
 export async function runRemoteZap(config: Config, target: string, runId: string, cancellation: AbortSignal, onVersion: (version: string) => void, capture = capturePublicResponse) {
   const signal = AbortSignal.any([cancellation, AbortSignal.timeout(180000)]);
   return zapScan(config, target, runId, signal, onVersion, capture);
+}
+export async function runRemoteZapCrawl(config: Config, seed: string, scope: string[], runId: string, cancellation: AbortSignal, onVersion: (version: string) => void, capture = capturePublicResponse) {
+  const approved = remoteZapInputSchema.parse({ url: seed, authorized: true, crawlUrls: scope });
+  const signal = AbortSignal.any([cancellation, AbortSignal.timeout(180000)]);
+  const service = serviceConfig(config.lab.zap);
+  onVersion(await zapVersion(service, signal));
+  await requireRemoteImport(service, signal);
+  const approvedUrls = approved.crawlUrls;
+  if (!approvedUrls) throw new InputError('LAB_NOT_APPROVED', 'Remote crawl requires an approved page list');
+  const allowed = new Set(approvedUrls);
+  const call = (endpoint: string, params: Record<string, string> = {}, requestSignal = signal) => zapCall(service, endpoint, requestSignal, params);
+  const result = await runZapCrawl(call, approved.url, approvedUrls, runId, signal, async url => {
+    if (!allowed.has(url)) throw new InputError('LAB_NOT_APPROVED', 'Remote crawl URL is not approved', 403);
+    await importRemoteResponse(service, url, signal, capture);
+  });
+  return { ...result, summary: { ...result.summary, remotePassive: 1, remoteCrawl: 1 } };
 }
 export async function readArtifact(root: string, relative: string, signal: AbortSignal) {
   if (!/^(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.(?:apk|ipa)$/.test(relative) || relative.split('/').some(part => part === '.' || part === '..')) throw new InputError('INVALID_ARTIFACT', 'Invalid artifact path');

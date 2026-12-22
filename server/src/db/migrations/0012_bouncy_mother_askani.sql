@@ -1,0 +1,1 @@
+ALTER TABLE `scans` ADD `lab_target_urls` text;

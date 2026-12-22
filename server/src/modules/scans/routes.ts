@@ -63,6 +63,13 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   router.get('/scanners', async (_req, res) => {
     res.json({ data: await scannerRegistry(config) });
   });
+  router.get('/scanners/zap/session', async (_req, res) => {
+    res.json({ data: await service.zapSession() });
+  });
+  router.post('/scanners/zap/session/reset', async (req, res) => {
+    z.object({ confirmed: z.literal(true) }).strict().parse(req.body);
+    res.json({ data: await service.resetZapLab() });
+  });
   router.get('/scans', (_req, res) => { res.json({ data: service.list() }); });
   router.post('/scans', async (req, res) => {
     const input = startScanSchema.parse(req.body);

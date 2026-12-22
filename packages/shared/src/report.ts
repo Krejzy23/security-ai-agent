@@ -30,7 +30,7 @@ export const reportSummarySchema = z.object({
   comparison: comparison.nullable(), complete: z.boolean(),
   sourceType: z.enum(['local', 'github']), mode: z.string().default('static'), branch: z.string().nullable(), revision: z.string().nullable(),
   createdAt: z.string(), startedAt: z.string().nullable(), finishedAt: z.string().nullable(),
-  sourceError: z.string().nullable(), labTargetUrl: z.string().nullable().optional(),
+  sourceError: z.string().nullable(), labTargetUrl: z.string().nullable().optional(), labTargetUrls: z.array(z.string()).nullable().optional(),
   scannerRuns: z.array(z.object({
     id: z.string(), scannerId: z.string(), version: z.string().nullable(), status: z.string(), findingCount: z.number().nullable(),
     startedAt: z.string().nullable(), finishedAt: z.string().nullable(), safeError: z.string().nullable(),

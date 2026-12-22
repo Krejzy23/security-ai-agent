@@ -11,7 +11,7 @@ import { ReportService, renderMarkdown } from '../src/modules/reports/service.js
 import { findingZapDetails } from '../src/modules/lab/zap-details.js';
 import { startScanSchema } from '@appsec/shared';
 import { parseConfig } from '../src/config/index.js';
-import { dockerCreateArgs, labTarget, readArtifact, runLabScanner } from '../src/modules/lab/runner.js';
+import { dockerCreateArgs, labTarget, readArtifact, runLabScanner, zapSessionStatus, resetZapSession } from '../src/modules/lab/runner.js';
 import { normalizeExpoDoctor, normalizeMobSf, normalizeZap, validateZapHistory } from '../src/modules/lab/results.js';
 
 const projectId = randomUUID();
@@ -46,6 +46,72 @@ describe('isolated testing lab', () => {
     }
     expect(() => labTarget(config('/tmp/test'), '/tmp/other', 'zap-passive')).toThrow('exact project');
   });
+
+  it('resets only an idle dedicated ZAP session and verifies that the session is fresh', async () => {
+    let messages = 2;
+    let pending = 0;
+    let active = false;
+    let resets = 0;
+    vi.stubGlobal('fetch', vi.fn(async (value: string, init: RequestInit) => {
+      const url = new URL(value);
+      expect(url.origin).toBe('http://127.0.0.1:9192');
+      expect(init.redirect).toBe('error');
+      if (url.pathname.endsWith('/version/')) return json({ version: '2.16.1' });
+      if (url.pathname.endsWith('/numberOfMessages/')) return json({ numberOfMessages: String(messages) });
+      if (url.pathname.endsWith('/recordsToScan/')) return json({ recordsToScan: String(pending) });
+      if (url.pathname.includes('/ascan/view/scans/')) return json({ scans: active ? [{ state: 'RUNNING' }] : [] });
+      if (url.pathname.includes('/spider/view/scans/')) return json({ scans: [] });
+      if (url.pathname.includes('/ajaxSpider/view/status/')) return json({ status: 'stopped' });
+      if (url.pathname.endsWith('/mode/')) return json({ mode: 'standard' });
+      if (url.pathname.endsWith('/newSession/')) {
+        expect(url.searchParams.get('name')).toBe('');
+        expect(url.searchParams.get('overwrite')).toBe('false');
+        resets++;
+        messages = 0;
+        return json({ Result: 'OK' });
+      }
+      throw new Error('unexpected ZAP API');
+    }));
+    const settings = config('/tmp/test');
+    expect(await zapSessionStatus(settings)).toEqual({ messages: 2, pendingPassive: 0, busy: false, ready: false });
+    pending = 1;
+    await expect(resetZapSession(settings)).rejects.toThrow('Wait for ZAP activity');
+    pending = 0;
+    active = true;
+    await expect(resetZapSession(settings)).rejects.toThrow('Wait for ZAP activity');
+    expect(resets).toBe(0);
+    active = false;
+    expect(await resetZapSession(settings)).toEqual({ messages: 0, pendingPassive: 0, busy: false, ready: true });
+    expect(await resetZapSession(settings)).toMatchObject({ ready: true });
+    expect(resets).toBe(1);
+  });
+
+  it('serializes a confirmed reset with queued AppSec scans and refuses concurrent resets', async () => withRoot(async root => {
+    const database = openDatabase(':memory:');
+    applyMigrations(database);
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    database.db.insert(projects).values({ id, name: 'Lab fixture', sourceType: 'local', sourceReference: root, createdAt: now, updatedAt: now }).run();
+    const adapter = vi.fn<typeof runLabScanner>(async (_id, _root, _config, runId, _signal, version) => {
+      version('2.16.1');
+      const normalized = normalizeZap({ alerts: [{ pluginId: '10038', url: target, risk: 'Medium' }] }, target, runId);
+      return { ...normalized, summary: { ...normalized.summary, enabledRules: 1, syntheticHistoryEntries: 1 } };
+    });
+    let finishReset!: (value: Awaited<ReturnType<typeof resetZapSession>>) => void;
+    const reset = vi.fn<typeof resetZapSession>(() => new Promise(resolve => { finishReset = resolve; }));
+    const service = new ScanService(database, config(root), undefined, undefined, undefined, adapter, undefined, reset);
+    try {
+      const resetting = service.resetZapLab();
+      await expect(service.resetZapLab()).rejects.toThrow('Wait for all AppSec scans');
+      const scan = await service.start(id, ['zap-passive'], undefined, false, true);
+      expect(service.get(scan).status).toBe('queued');
+      expect(adapter).not.toHaveBeenCalled();
+      finishReset({ messages: 0, pendingPassive: 0, busy: false, ready: true });
+      expect(await resetting).toMatchObject({ ready: true });
+      await vi.waitFor(() => expect(service.get(scan).status).toBe('completed'));
+      expect(adapter).toHaveBeenCalledOnce();
+    } finally { finishReset?.({ messages: 0, pendingPassive: 0, busy: false, ready: true }); await service.shutdown(); database.close(); }
+  }));
 
   it('validates regular APK/IPA files and rejects symlinks, traversal and invalid bytes', async () => withRoot(async root => {
     await writeFile(join(root, 'app.apk'), Buffer.from([0x50, 0x4b, 3, 4, 1]));

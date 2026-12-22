@@ -12,15 +12,16 @@ import { runLocalScanner } from '../scanners/local-runner.js';
 import { isLabScanner, remoteZapInputSchema } from '@appsec/shared';
 import type { ScannerId, RemoteZapInput } from '@appsec/shared';
 import { SecurityPolicyService } from '../security-policies/service.js';
-import { labTarget, runLabScanner, runRemoteZap } from '../lab/runner.js';
+import { labTarget, runLabScanner, runRemoteZap, runRemoteZapCrawl, zapSessionStatus, resetZapSession } from '../lab/runner.js';
 import { findingZapDetails } from '../lab/zap-details.js';
 
 export class ScanService {
   private active = new Map<string, AbortController>();
   private pending: string[] = [];
   private stopped = false;
+  private resettingZap = false;
   private get gates() { return new SecurityPolicyService(this.database); }
-  constructor(private database: AppDatabase, private config: Config, private audit = auditProject, private local = runLocalScanner, private source = withScanSource, private lab = runLabScanner, private remoteLab = runRemoteZap) {}
+  constructor(private database: AppDatabase, private config: Config, private audit = auditProject, private local = runLocalScanner, private source = withScanSource, private lab = runLabScanner, private remoteLab = runRemoteZap, private resetZap = resetZapSession, private remoteCrawl = runRemoteZapCrawl) {}
 
   recover() {
     const now = new Date().toISOString();
@@ -54,8 +55,8 @@ export class ScanService {
     const lab = selected.find(isLabScanner);
     const remote = remoteZap === undefined ? undefined : remoteZapInputSchema.parse(remoteZap);
     if (remote) {
-      if (!labConsent || selected.length !== 1 || lab !== 'zap-passive' || activeConsent || branch !== undefined || githubConsent || monitorRunId) {
-        throw new InputError('LAB_CONSENT', 'Remote testing requires a separately approved passive ZAP scan', 403);
+      if (!labConsent || selected.length !== 1 || lab !== (remote.crawlUrls ? 'zap-crawl' : 'zap-passive') || activeConsent || branch !== undefined || githubConsent || monitorRunId) {
+        throw new InputError('LAB_CONSENT', 'Remote testing requires a separately approved passive ZAP scan or controlled crawl', 403);
       }
       await this.authorizeRemoteAsset(project);
     } else if (lab) {
@@ -78,7 +79,7 @@ export class ScanService {
           throw new InputError('MONITOR_CONSENT', 'Monitoring authorization is no longer valid', 403);
         }
       }
-      tx.insert(scans).values({ id, projectId, mode: lab ?? 'static', status: 'queued', selectedScanners: selected, sourceBranch, labTargetUrl: remote?.url ?? null, createdAt: new Date().toISOString() }).run();
+      tx.insert(scans).values({ id, projectId, mode: lab ?? 'static', status: 'queued', selectedScanners: selected, sourceBranch, labTargetUrl: remote?.url ?? null, labTargetUrls: remote?.crawlUrls ?? null, createdAt: new Date().toISOString() }).run();
       for (const scannerId of selected) tx.insert(scannerRuns).values({ id: randomUUID(), scanId: id, scannerId, status: 'queued' }).run();
       if (monitorRunId) tx.update(cveMonitorRuns).set({ scanId: id, status: 'queued' }).where(eq(cveMonitorRuns.id, monitorRunId)).run();
       if (!lab) this.gates.bind(id, projectId);
@@ -91,8 +92,25 @@ export class ScanService {
     if (project.sourceType === 'local') await approvedProject(project.sourceReference, this.config.approvedRoots);
     else approvedRepository(project.sourceReference, project.defaultBranch ?? '', this.config);
   }
+  async zapSession() {
+    const status = await zapSessionStatus(this.config);
+    const busy = status.busy || this.resettingZap || this.active.size > 0 || this.pending.length > 0;
+    return { ...status, busy, ready: status.ready && !busy };
+  }
+  async resetZapLab() {
+    if (this.stopped || this.resettingZap || this.active.size || this.pending.length) {
+      throw new InputError('LAB_BUSY', 'Wait for all AppSec scans to finish before resetting ZAP', 409);
+    }
+    this.resettingZap = true;
+    try {
+      return await this.resetZap(this.config);
+    } finally {
+      this.resettingZap = false;
+      this.pump();
+    }
+  }
   private pump() {
-    if (this.stopped || this.active.size) return;
+    if (this.stopped || this.active.size || this.resettingZap) return;
     const id = this.pending.shift();
     if (!id) return;
     const controller = new AbortController();
@@ -140,7 +158,9 @@ export class ScanService {
           this.database.db.update(scannerRuns).set({ version }).where(eq(scannerRuns.id, run.id)).run();
         };
         let normalized;
-        if (scan.labTargetUrl && run.scannerId === 'zap-passive') {
+        if (scan.labTargetUrl && run.scannerId === 'zap-crawl' && scan.labTargetUrls) {
+          normalized = await this.remoteCrawl(config, scan.labTargetUrl, scan.labTargetUrls, run.id, signal, onVersion);
+        } else if (scan.labTargetUrl && run.scannerId === 'zap-passive') {
           normalized = await this.remoteLab(config, scan.labTargetUrl, run.id, signal, onVersion);
         } else if (isLabScanner(run.scannerId)) {
           normalized = await this.lab(run.scannerId, root, config, run.id, signal, onVersion);
@@ -232,6 +252,6 @@ export class ScanService {
     this.stopped = true;
     for (const id of this.pending.splice(0)) { this.finish(id, 'cancelled', null); this.evaluateGate(id); }
     for (const controller of this.active.values()) controller.abort();
-    while (this.active.size) await new Promise(resolve => setTimeout(resolve, 25));
+    while (this.active.size || this.resettingZap) await new Promise(resolve => setTimeout(resolve, 25));
   }
 }

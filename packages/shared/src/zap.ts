@@ -1,5 +1,13 @@
 import { z } from 'zod';
 
+export const zapSessionSchema = z.object({
+  messages: z.number().int().nonnegative(),
+  pendingPassive: z.number().int().nonnegative(),
+  busy: z.boolean(),
+  ready: z.boolean(),
+});
+export type ZapSession = z.infer<typeof zapSessionSchema>;
+
 const ruleId = z.string().regex(/^\d{1,10}$/);
 const alertRef = z.string().regex(/^\d{1,10}(?:-\d{1,6})?$/);
 export const zapEvidenceHeaders = ['cache-control', 'pragma', 'expires', 'age', 'content-security-policy', 'content-security-policy-report-only', 'x-frame-options', 'x-content-type-options', 'access-control-allow-origin', 'access-control-allow-credentials', 'strict-transport-security', 'content-type', 'set-cookie', 'server', 'x-powered-by', 'location', 'referrer-policy', 'x-aspnet-version', 'x-backend-server', 'x-chromelogger-data', 'x-debug-token'] as const;

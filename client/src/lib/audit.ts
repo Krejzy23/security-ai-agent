@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { securityPolicySchema, policyHistorySchema, scanGateSchema, gateHistorySchema, gateEvaluationSchema, type SecurityPolicyInput } from '@appsec/shared';
 import { cveMonitorSchema, cveScheduleSchema, type CveScheduleInput } from '@appsec/shared';
 import { vulnerabilityInventorySchema, vulnerabilityDetailSchema, workflowSchema, bulkWorkflowResultSchema, assetRiskSchema, type WorkflowInput, type BulkWorkflowInput, type AssetCriticality, comparisonResolutionSchema, type ComparisonResolveInput } from '@appsec/shared';
-import { errorResponseSchema, projectSchema, scanSchema, scanDetailSchema, findingSchema, scannerIdSchema, aiActionSchema, aiSettingsSchema, aiUsageSchema, memoryEntrySchema, evaluationSchema, reportSummarySchema, comparisonScanOptionsSchema, projectTrendSchema } from '@appsec/shared';
+import { errorResponseSchema, projectSchema, scanSchema, scanDetailSchema, findingSchema, scannerIdSchema, aiActionSchema, aiSettingsSchema, aiUsageSchema, memoryEntrySchema, evaluationSchema, reportSummarySchema, comparisonScanOptionsSchema, projectTrendSchema, zapSessionSchema } from '@appsec/shared';
 import type { ScannerId, AiProviderId, AiTool, RemoteZapInput } from '@appsec/shared';
 import type { findingReviewSchema, aiFeedbackSchema, projectNoteSchema, testObservationSchema } from '@appsec/shared';
 
@@ -35,6 +35,8 @@ async function data<T>(path: string, schema: z.ZodType<T>, method = 'GET', body?
 export const auditApi = {
   projects: () => data('/projects', z.array(projectSchema)),
   scanners: () => data('/scanners', z.array(scannerSchema)),
+  zapSession: () => data('/scanners/zap/session', zapSessionSchema),
+  resetZapSession: () => data('/scanners/zap/session/reset', zapSessionSchema, 'POST', { confirmed: true }),
   register: (name: string, path: string) => data('/projects', projectSchema, 'POST', { name, path, authorized: true }),
   registerGitHub: (name: string, repository: string, branch: string) => data('/projects', projectSchema, 'POST', { name, sourceType: 'github', repository, branch, authorized: true }),
   scans: () => data('/scans', z.array(scanSchema)),

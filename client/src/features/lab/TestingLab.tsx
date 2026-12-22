@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   FlaskConical,
   Globe,
@@ -6,8 +6,14 @@ import {
   Stethoscope,
   Crosshair,
   Network,
+  RotateCcw,
 } from "lucide-react";
-import { remoteZapUrlSchema, type LabScannerId } from "@appsec/shared";
+import {
+  remoteZapUrlSchema,
+  remoteZapInputSchema,
+  type LabScannerId,
+  type ZapSession,
+} from "@appsec/shared";
 import type { Project, Scanner } from "../../lib/audit";
 import { auditApi } from "../../lib/audit";
 import {
@@ -17,6 +23,7 @@ import {
   field,
   Panel,
   primary,
+  secondary,
   scannerNames,
 } from "../../components/ui";
 
@@ -78,10 +85,16 @@ export function TestingLab({
   const [projectId, setProjectId] = useState("");
   const [remoteTarget, setRemoteTarget] = useState(false);
   const [remoteUrl, setRemoteUrl] = useState("");
+  const [remotePages, setRemotePages] = useState("");
   const [consent, setConsent] = useState(false);
   const [activeConsent, setActiveConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [zapStatus, setZapStatus] = useState<ZapSession>();
+  const [zapSessionError, setZapSessionError] = useState("");
+  const [zapRefresh, setZapRefresh] = useState(0);
+  const [resetConfirmed, setResetConfirmed] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const needsActiveConsent = mode === "zap-active" || mode === "mobsf-dynamic";
   const isZap =
     mode === "zap-passive" || mode === "zap-crawl" || mode === "zap-active";
@@ -102,14 +115,30 @@ export function TestingLab({
               : project.lab?.expo,
   );
   const eligibleIds = new Set(eligible.map((project) => project.id));
-  const remote = mode === "zap-passive" && remoteTarget;
+  const canUseRemote = mode === "zap-passive" || mode === "zap-crawl";
+  const remote = canUseRemote && remoteTarget;
+  const remoteCrawl = remote && mode === "zap-crawl";
   const parsedUrl = remoteZapUrlSchema.safeParse(remoteUrl);
+  const additionalUrls = remotePages
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) =>
+      parsedUrl.success && line.startsWith("/") && !line.startsWith("//")
+        ? new URL(parsedUrl.data).origin + line
+        : line,
+    );
+  const parsedRemote = remoteZapInputSchema.safeParse({
+    url: remoteUrl,
+    authorized: true,
+    ...(remoteCrawl ? { crawlUrls: [remoteUrl, ...additionalUrls] } : {}),
+  });
   const options = remote ? projects : isZap ? localProjects : eligible;
   const project =
     options.find((item) => item.id === projectId) ??
     (isZap ? undefined : options[0]);
   const approved =
-    !!project && (remote ? parsedUrl.success : eligibleIds.has(project.id));
+    !!project && (remote ? parsedRemote.success : eligibleIds.has(project.id));
   const scopeField =
     mode === "zap-crawl"
       ? "zapUrl and zapCrawlUrls"
@@ -117,6 +146,30 @@ export function TestingLab({
         ? "zapUrl, zapActiveUrl and zapActiveIsolated"
         : "zapUrl";
   const scanner = scanners.find((item) => item.id === mode);
+  const available = !!scanner?.available;
+  useEffect(() => {
+    if (!isZap || !available) return;
+    let disposed = false;
+    setZapStatus(undefined);
+    setZapSessionError("");
+    void auditApi
+      .zapSession()
+      .then((status) => {
+        if (!disposed) setZapStatus(status);
+      })
+      .catch((reason) => {
+        if (!disposed)
+          setZapSessionError(
+            reason instanceof Error
+              ? reason.message
+              : "ZAP session unavailable",
+          );
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [isZap, available, zapRefresh]);
+  const zapReady = !isZap || (!!zapStatus?.ready && !resetting);
   const target = remote
     ? parsedUrl.success
       ? parsedUrl.data
@@ -132,7 +185,7 @@ export function TestingLab({
             : project?.sourceReference;
   return (
     <div className="space-y-5">
-      <div className="grid gap-3 lg:grid-cols-3 xl:grid-cols-5">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {modes.map(({ id, icon: Icon, title, description }) => {
           const state = scanners.find((item) => item.id === id);
           return (
@@ -145,7 +198,8 @@ export function TestingLab({
               aria-pressed={mode === id}
               onClick={() => {
                 setMode(id);
-                if (id !== "zap-passive") setRemoteTarget(false);
+                if (id !== "zap-passive" && id !== "zap-crawl")
+                  setRemoteTarget(false);
                 setConsent(false);
                 setActiveConsent(false);
                 setError("");
@@ -177,7 +231,106 @@ export function TestingLab({
             }
           />
         )}
-        {mode === "zap-passive" && (
+        {isZap && available && (
+          <div className="mt-4 rounded-lg border border-slate-700/70 bg-slate-950/25 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="font-medium text-slate-200">
+                  Dedicated ZAP session
+                </p>
+                <p
+                  role="status"
+                  className={`mt-1 text-xs ${
+                    zapStatus?.ready ? "text-teal-300" : "text-amber-300"
+                  }`}
+                >
+                  {resetting
+                    ? "Resetting session…"
+                    : zapStatus?.busy
+                      ? "Session busy — wait for all scans to finish."
+                      : zapStatus?.ready
+                        ? "Ready for a new scan"
+                        : zapStatus
+                          ? `Reset required · ${zapStatus.messages} history entries`
+                          : zapSessionError
+                            ? "Unable to check session state"
+                            : "Checking session…"}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  className={secondary}
+                  disabled={resetting || busy}
+                  onClick={() => {
+                    setResetConfirmed(false);
+                    setZapRefresh((value) => value + 1);
+                  }}
+                >
+                  Refresh status
+                </button>
+                <button
+                  className={secondary}
+                  disabled={
+                    busy ||
+                    resetting ||
+                    !zapStatus ||
+                    zapStatus.busy ||
+                    zapStatus.ready
+                  }
+                  onClick={() => setResetConfirmed(true)}
+                >
+                  <RotateCcw size={15} /> Reset ZAP session
+                </button>
+              </div>
+            </div>
+            <p className="mt-2 text-xs text-slate-400">
+              Each scan requires a fresh dedicated ZAP session. Reset clears
+              temporary HTTP history and alerts; saved AppSec scans and reports
+              are retained.
+            </p>
+            {resetConfirmed && (
+              <div className="mt-3 rounded-lg border border-amber-700/60 bg-amber-950/20 p-3 text-sm text-amber-200">
+                <p>Clear previous temporary ZAP history and alerts now?</p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button
+                    className={primary}
+                    disabled={resetting || busy || zapStatus?.busy}
+                    onClick={() => {
+                      setResetConfirmed(false);
+                      setResetting(true);
+                      setZapSessionError("");
+                      setConsent(false);
+                      setActiveConsent(false);
+                      void auditApi
+                        .resetZapSession()
+                        .then((status) => setZapStatus(status))
+                        .catch((reason) => {
+                          setZapStatus(undefined);
+                          setZapSessionError(
+                            reason instanceof Error
+                              ? reason.message
+                              : "ZAP reset failed",
+                          );
+                        })
+                        .finally(() => setResetting(false));
+                    }}
+                  >
+                    Confirm reset
+                  </button>
+                  <button
+                    className={secondary}
+                    disabled={resetting}
+                    onClick={() => setResetConfirmed(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+            <ErrorNotice message={zapSessionError} />
+          </div>
+        )}
+        {canUseRemote && (
           <label className="mt-4 block text-sm">
             Target type
             <select
@@ -254,14 +407,45 @@ export function TestingLab({
                   }}
                 />
                 <span className="mt-1 block text-xs text-slate-400">
-                  One HTTPS GET, no redirects, login credentials, query strings,
-                  crawling or active attacks. ZAP analyzes the captured response
-                  in its isolated lab.
+                  {remoteCrawl
+                    ? "One HTTPS GET per linked approved page. No redirects, forms, credentials, query strings, JavaScript execution or active attacks. ZAP analyzes captured responses in isolation."
+                    : "One HTTPS GET, no redirects, login credentials, query strings, crawling or active attacks. ZAP analyzes the captured response in its isolated lab."}
                 </span>
                 {remoteUrl && !parsedUrl.success && (
                   <span className="mt-1 block text-xs text-amber-300">
                     Enter a public HTTPS URL without a port, credentials, query
                     string or fragment.
+                  </span>
+                )}
+              </label>
+            )}
+            {remoteCrawl && (
+              <label className="block text-sm">
+                Additional approved pages (one per line)
+                <textarea
+                  className={`${field} min-h-28`}
+                  value={remotePages}
+                  maxLength={5000}
+                  disabled={busy}
+                  placeholder={
+                    "/about\nhttps://your-deployed-app.example.com/contact"
+                  }
+                  onChange={(event) => {
+                    setRemotePages(event.target.value);
+                    setConsent(false);
+                    setError("");
+                  }}
+                />
+                <span className="mt-1 block text-xs text-slate-400">
+                  Add 1–9 exact HTTPS URLs on the seed's origin, or
+                  root-relative paths. Only literal links to these pages will be
+                  followed, up to three link levels.
+                </span>
+                {remotePages && !parsedRemote.success && (
+                  <span className="mt-1 block text-xs text-amber-300">
+                    Use distinct same-origin HTTPS URLs without query strings,
+                    credentials, ports or fragments. The seed must not be
+                    repeated.
                   </span>
                 )}
               </label>
@@ -318,7 +502,12 @@ export function TestingLab({
                   </p>
                   {mode === "zap-crawl" && (
                     <ul className="mt-2 space-y-1 text-xs text-slate-400">
-                      {project?.lab?.zapCrawlUrls?.map((url) => (
+                      {(remoteCrawl
+                        ? parsedRemote.success
+                          ? parsedRemote.data.crawlUrls
+                          : []
+                        : project?.lab?.zapCrawlUrls
+                      )?.map((url) => (
                         <li className="break-all" key={url}>
                           {url}
                         </li>
@@ -355,9 +544,11 @@ export function TestingLab({
                     disabled={busy || !approved}
                     onChange={(event) => setConsent(event.target.checked)}
                   />{" "}
-                  {remote
-                    ? "I own this exact deployed website or have explicit permission to test it. I authorize one public HTTPS GET and passive analysis in the isolated ZAP lab."
-                    : "I authorize this exact test on my isolated test environment. I understand the selected tool's scope and have prepared its dedicated lab."}
+                  {remoteCrawl
+                    ? "I own this deployed website or have explicit permission to test it. I authorize one HTTPS GET per linked, explicitly listed page, within the crawl limits."
+                    : remote
+                      ? "I own this exact deployed website or have explicit permission to test it. I authorize one public HTTPS GET and passive analysis in the isolated ZAP lab."
+                      : "I authorize this exact test on my isolated test environment. I understand the selected tool's scope and have prepared its dedicated lab."}
                 </label>
                 {needsActiveConsent && (
                   <label className="flex items-start gap-2 rounded-lg border border-amber-700/60 bg-amber-950/20 p-3 text-sm text-amber-200">
@@ -380,6 +571,7 @@ export function TestingLab({
                   className={primary}
                   disabled={
                     !scanner?.available ||
+                    !zapReady ||
                     !project ||
                     !approved ||
                     !consent ||
@@ -392,6 +584,7 @@ export function TestingLab({
                       !approved ||
                       !consent ||
                       !scanner?.available ||
+                      !zapReady ||
                       busy ||
                       (needsActiveConsent && !activeConsent)
                     )
@@ -407,8 +600,8 @@ export function TestingLab({
                         undefined,
                         true,
                         needsActiveConsent && activeConsent,
-                        remote && parsedUrl.success
-                          ? { url: parsedUrl.data, authorized: true }
+                        remote && parsedRemote.success
+                          ? parsedRemote.data
                           : undefined,
                       )
                       .then((result) => {
@@ -429,9 +622,11 @@ export function TestingLab({
                   <FlaskConical size={16} />{" "}
                   {busy
                     ? "Starting…"
-                    : remote
-                      ? "Launch passive web test"
-                      : "Launch isolated test"}
+                    : remoteCrawl
+                      ? "Launch controlled web crawl"
+                      : remote
+                        ? "Launch passive web test"
+                        : "Launch isolated test"}
                 </button>
               </>
             )}

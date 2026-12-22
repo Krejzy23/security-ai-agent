@@ -26,6 +26,7 @@ export const scans = sqliteTable('scans', {
   sourceBranch: text('source_branch'),
   sourceError: text('source_error'),
   labTargetUrl: text('lab_target_url'),
+  labTargetUrls: text('lab_target_urls', { mode: 'json' }).$type<string[]>(),
   createdAt: text('created_at').notNull(),
   startedAt: text('started_at'),
   finishedAt: text('finished_at'),

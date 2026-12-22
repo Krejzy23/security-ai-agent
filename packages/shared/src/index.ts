@@ -61,7 +61,7 @@ export const startScanSchema = z.object({
   activeConsent: z.boolean().default(false),
   branch: githubBranchSchema.optional(),
   remoteZap: remoteZapInputSchema.optional(),
-}).strict().refine(value => !value.scanners.some(id => id === 'npm-audit' || id === 'osv-scanner') || value.networkConsent).refine(value => !value.scanners.some(isLabScanner) || (value.scanners.length === 1 && value.labConsent && !value.branch && !value.githubConsent)).refine(value => !value.scanners.some(id => id === 'zap-active' || id === 'mobsf-dynamic') || value.activeConsent).refine(value => !value.remoteZap || (value.scanners.length === 1 && value.scanners[0] === 'zap-passive' && value.labConsent && value.networkConsent && !value.activeConsent));
+}).strict().refine(value => !value.scanners.some(id => id === 'npm-audit' || id === 'osv-scanner') || value.networkConsent).refine(value => !value.scanners.some(isLabScanner) || (value.scanners.length === 1 && value.labConsent && !value.branch && !value.githubConsent)).refine(value => !value.scanners.some(id => id === 'zap-active' || id === 'mobsf-dynamic') || value.activeConsent).refine(value => !value.remoteZap || (value.scanners.length === 1 && (value.remoteZap.crawlUrls ? value.scanners[0] === 'zap-crawl' : value.scanners[0] === 'zap-passive') && value.labConsent && value.networkConsent && !value.activeConsent));
 export const projectSchema = z.object({
   id: z.string(), name: z.string(), sourceReference: z.string(),
   sourceType: z.enum(['local', 'github']),
@@ -76,6 +76,7 @@ export const scanSchema = z.object({
   sourceRevision: z.string().nullable(),
   sourceError: z.string().nullable(),
   labTargetUrl: z.string().nullable().optional(),
+  labTargetUrls: z.array(z.string()).nullable().optional(),
 });
 export const scanDetailSchema = scanSchema.extend({
   runs: z.array(z.object({ id: z.string(), scannerId: z.string(), status: z.string(), version: z.string().nullable(), safeError: z.string().nullable(), summary: z.record(z.string(), z.number()).nullable() })),

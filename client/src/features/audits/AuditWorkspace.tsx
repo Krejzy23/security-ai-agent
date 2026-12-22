@@ -9,6 +9,7 @@ import {
   Loading,
   Panel,
   primary,
+  secondary,
 } from "../../components/ui";
 import { Dashboard } from "../dashboard/Dashboard";
 import { AssetsPage } from "../assets/AssetsPage";
@@ -157,7 +158,14 @@ export function AuditWorkspace({
         />
       );
     case "githubActions":
-      return <GitHubActionsPage projects={projects} navigate={navigate} initialProject={route.projectId} key={route.projectId ?? "ci"} />;
+      return (
+        <GitHubActionsPage
+          projects={projects}
+          navigate={navigate}
+          initialProject={route.projectId}
+          key={route.projectId ?? "ci"}
+        />
+      );
     case "history":
       return (
         <Panel
@@ -224,13 +232,34 @@ export function AuditWorkspace({
             (run) =>
               run.status !== "completed" || (run.summary?.exceptions ?? 0) > 0,
           )) && (
-          <p
+          <div
             role="status"
             className="rounded-lg border border-amber-500/30 bg-amber-950/20 p-3 text-sm text-amber-200"
           >
-            Partial coverage. One or more scanner runs or checks did not
-            complete successfully.
-          </p>
+            <p>
+              Partial coverage. One or more scanner runs or checks did not
+              complete successfully.
+            </p>
+            {detail.runs
+              .filter((run) => run.safeError)
+              .map((run) => (
+                <p key={run.id} className="mt-1 text-xs">
+                  {run.safeError}
+                </p>
+              ))}
+            {detail.runs.some(
+              (run) =>
+                run.scannerId.startsWith("zap-") &&
+                run.safeError?.toLowerCase().includes("session"),
+            ) && (
+              <button
+                className={`${secondary} mt-2`}
+                onClick={() => navigate("lab")}
+              >
+                Open Testing Lab to reset ZAP
+              </button>
+            )}
+          </div>
         )}
       {!detail ? (
         !workspace.detailError && <Loading label="Loading scan details…" />
@@ -246,7 +275,9 @@ export function AuditWorkspace({
           onDelete={removeScan}
           onVulnerabilities={() => navigate("vulnerabilities", scanParams)}
           baselineScanId={route.baselineScanId}
-          onCompareScans={(scanId, baselineScanId) => navigate("scans", { scanId, baselineScanId })}
+          onCompareScans={(scanId, baselineScanId) =>
+            navigate("scans", { scanId, baselineScanId })
+          }
           onOpenFinding={openFinding}
           onPolicies={(projectId) => navigate("policies", { projectId })}
         />
@@ -269,12 +300,14 @@ export function AuditWorkspace({
         !workspace.detailError && <Loading label="Loading scan results…" />
       ) : page === "reports" ? (
         <ReportPanel
-            findings={findings}
+          findings={findings}
           key={selected}
           scanId={selected}
           revision={revision}
           baselineScanId={route.baselineScanId}
-          onCompareScans={(scanId, baselineScanId) => navigate("reports", { scanId, baselineScanId })}
+          onCompareScans={(scanId, baselineScanId) =>
+            navigate("reports", { scanId, baselineScanId })
+          }
           onOpenFinding={openFinding}
           onPolicies={(projectId) => navigate("policies", { projectId })}
         />

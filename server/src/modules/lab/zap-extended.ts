@@ -97,7 +97,7 @@ async function ensureFresh(call: Call) {
   const count = z.object({ numberOfMessages: number }).parse(await call('core/view/numberOfMessages')).numberOfMessages;
   const scans = z.object({ scans: z.array(z.unknown()) }).parse(await call('ascan/view/scans')).scans;
   const queued = z.object({ recordsToScan: number }).parse(await call('pscan/view/recordsToScan')).recordsToScan;
-  if (count !== 0 || queued !== 0 || scans.length !== 0) throw new InputError('LAB_BUSY', 'Reset the dedicated ZAP session before this test');
+  if (count !== 0 || queued !== 0 || scans.length !== 0) throw new InputError('LAB_BUSY', 'Reset the dedicated ZAP session in Testing Lab before this test');
   const { scanners } = z.object({ scanners: z.array(z.object({ enabled: z.union([z.boolean(), z.enum(['true','false'])]) })).max(2000) }).parse(await call('pscan/view/scanners'));
   const enabled = scanners.filter(scanner => scanner.enabled === true || scanner.enabled === 'true').length;
   const { scanOnlyInScope } = z.object({ scanOnlyInScope: z.union([z.boolean(), z.enum(['true','false'])]) }).parse(await call('pscan/view/scanOnlyInScope'));
@@ -139,7 +139,7 @@ async function finishAlerts(call: Call, signal: AbortSignal, scope: string[], ma
   return { findings: [...rows.values()], summary: { total: rows.size, duplicates: alerts.length - rows.size, requests: history.real.length, syntheticHistoryEntries: history.placeholders, visitedPages: new Set(history.real.map(row => mode === 'zap-active' ? new URL(row.url).pathname : row.url)).size } };
 }
 
-export async function runZapCrawl(call: Call, seed: string, scope: string[], runId: string, signal: AbortSignal) {
+export async function runZapCrawl(call: Call, seed: string, scope: string[], runId: string, signal: AbortSignal, accessPage = (url: string) => access(call, url)) {
   const enabledRules = await ensureFresh(call);
   const allowed = new Set(scope);
   if (!allowed.has(seed) || allowed.size > 10) throw new Error('Invalid crawl scope');
@@ -150,16 +150,17 @@ export async function runZapCrawl(call: Call, seed: string, scope: string[], run
     if (visited.has(url)) continue;
     signal.throwIfAborted();
     if (!allowed.has(url) || depth > MAX_DEPTH || visited.size >= 10) throw new Error('Crawl limit exceeded');
-    await access(call, url);
+    await accessPage(url);
     visited.add(url);
     const history = await readHistory(call, scope, value => visited.has(value), visited.size);
-    if (history.real.length !== visited.size) throw new Error('Unexpected duplicate crawl traffic');
+    if (history.real.length !== visited.size || new Set(history.real.map(row => row.url)).size !== visited.size) throw new Error('Unexpected duplicate crawl traffic');
     const response = history.real.find(row => row.url === url);
     if (!response) throw new Error('Crawl response missing');
     if (response.status < 200 || response.status >= 300 || !response.contentType.toLowerCase().includes('text/html') || depth === MAX_DEPTH) continue;
     for (const link of crawlLinks(response.body, url, allowed)) if (!visited.has(link)) pending.push({ url: link, depth: depth + 1 });
   }
   const normalized = await finishAlerts(call, signal, scope, value => visited.has(value), visited.size, runId, 'zap-crawl');
+  if (normalized.summary.requests !== visited.size || normalized.summary.visitedPages !== visited.size) throw new Error('Incomplete crawl history');
   return { ...normalized, summary: { ...normalized.summary, enabledRules, approvedPages: allowed.size, maxDepth: MAX_DEPTH } };
 }
 

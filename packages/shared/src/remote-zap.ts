@@ -12,5 +12,16 @@ export const remoteZapUrlSchema = z.string().trim().min(1).max(512).refine(value
     !['localhost', 'local', 'internal', 'test', 'invalid', 'example', 'onion', 'arpa', 'lan', 'home'].includes(labels.at(-1) ?? '') &&
     !value.split('/').slice(3).some(segment => segment === '.' || segment === '..');
 }, 'Enter a public HTTPS URL with no port, credentials, query or fragment').transform(value => new URL(value).href);
-export const remoteZapInputSchema = z.object({ url: remoteZapUrlSchema, authorized: z.literal(true) }).strict();
+export const remoteZapInputSchema = z.object({
+  url: remoteZapUrlSchema,
+  authorized: z.literal(true),
+  crawlUrls: z.array(remoteZapUrlSchema).min(2).max(10).optional(),
+}).strict().refine(value => {
+  if (!value.crawlUrls) return true;
+  try {
+    const origin = new URL(value.url).origin;
+    return new Set(value.crawlUrls).size === value.crawlUrls.length && value.crawlUrls.includes(value.url) &&
+      value.crawlUrls.every(url => new URL(url).origin === origin);
+  } catch { return false; }
+}, 'Approve the seed and up to nine distinct additional HTTPS URLs on the exact same origin');
 export type RemoteZapInput = z.infer<typeof remoteZapInputSchema>;

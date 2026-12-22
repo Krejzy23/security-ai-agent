@@ -96,6 +96,17 @@ describe('foundation', () => {
     expect((await request('/api/health', { method: 'POST' })).status).toBe(403);
   });
 
+  it('protects the ZAP reset endpoint and requires an explicit confirmation', async () => {
+    const path = '/api/scanners/zap/session/reset';
+    const headers = { Origin: 'http://127.0.0.1:5173', 'Content-Type': 'application/json' };
+    expect((await request(path, { method: 'POST', headers, body: JSON.stringify({ confirmed: true }) })).status).toBe(401);
+    const session = await request('/api/session', { headers: { 'X-AppSec-Client': '1' } });
+    const authorized = { ...headers, Authorization: `Bearer ${(await session.json()).data.token}` };
+    expect((await request(path, { method: 'POST', headers: authorized, body: JSON.stringify({ confirmed: false }) })).status).toBe(400);
+    expect((await request(path, { method: 'POST', headers: authorized, body: JSON.stringify({ confirmed: true, url: 'https://other.example.com' }) })).status).toBe(400);
+    expect((await request(path, { method: 'POST', headers: authorized, body: JSON.stringify({ confirmed: true }) })).status).toBe(503);
+  });
+
   it('handles malformed and oversized JSON safely', async () => {
     const headers = { Origin: 'http://127.0.0.1:5173', 'Content-Type': 'application/json' };
     const malformed = await request('/api/unknown', { method: 'POST', headers, body: '{invalid' });

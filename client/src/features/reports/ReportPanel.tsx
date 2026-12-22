@@ -123,9 +123,25 @@ export function ReportPanel({
             </div>
             <ErrorNotice message={summary.sourceError ?? undefined} />
             {summary.labTargetUrl && (
-              <p className="rounded-lg border border-sky-800 p-3 break-all text-sm text-sky-200">
-                Remote passive HTTPS test · {summary.labTargetUrl}
-              </p>
+              <div className="rounded-lg border border-sky-800 p-3 break-all text-sm text-sky-200">
+                {summary.mode === "zap-crawl"
+                  ? "Remote controlled HTTPS crawl"
+                  : "Remote passive HTTPS test"}{" "}
+                · {summary.labTargetUrl}
+                {summary.labTargetUrls && (
+                  <details className="mt-2 text-xs">
+                    <summary className="cursor-pointer">
+                      Approved crawl scope ({summary.labTargetUrls.length}{" "}
+                      pages)
+                    </summary>
+                    <ul className="mt-2 space-y-1">
+                      {summary.labTargetUrls.map((url) => (
+                        <li key={url}>{url}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </div>
             )}
             {summary.mode === "mobsf-dynamic" && (
               <p className="rounded-lg border border-sky-800 p-3 text-sm text-sky-200">
