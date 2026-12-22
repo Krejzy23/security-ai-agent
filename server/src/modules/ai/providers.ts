@@ -97,6 +97,24 @@ async function postJson(url: string, payload: unknown, signal: AbortSignal, tran
   } finally { await reader.cancel().catch(() => undefined); }
 }
 
+async function confirmLocalOllamaModel(modelName: string, signal: AbortSignal, transport: typeof fetch) {
+  const show = await postJson('http://127.0.0.1:11434/api/show', { model: modelName }, signal, transport);
+  const model = z.object({ model_info: z.record(z.string(), z.unknown()), remote_host: z.string().optional(), remote_model: z.string().optional() }).safeParse(show);
+  if (!model.success || !Object.keys(model.data.model_info).length || model.data.remote_host || model.data.remote_model) throw new ProviderError('Ollama model is not confirmed local');
+}
+
+// A status check reads model metadata only. Inference still revalidates the model independently.
+export async function ollamaAvailability(settings: ProviderSettings, transport: typeof fetch = fetch): Promise<string | null> {
+  try {
+    await confirmLocalOllamaModel(settings.model, AbortSignal.timeout(2000), transport);
+    return null;
+  } catch (error) {
+    return error instanceof ProviderError && error.message === 'Ollama model is not confirmed local'
+      ? error.message
+      : 'Local Ollama server or configured model is unavailable on 127.0.0.1:11434';
+  }
+}
+
 export function createProvider(config: Config, transport: typeof fetch = fetch): AiProvider {
   return {
     async generate(settings, context, maxOutputTokens, signal) {
@@ -115,9 +133,7 @@ export function createProvider(config: Config, transport: typeof fetch = fetch):
           .flatMap(item => item.content ?? []).filter(item => item.type === 'output_text').map(item => item.text ?? '').join('') || null : null;
         return { text, inputTokens: response.usage.input_tokens, outputTokens: response.usage.output_tokens };
       }
-      const show = await postJson('http://127.0.0.1:11434/api/show', { model: settings.model }, signal, transport);
-      const model = z.object({ model_info: z.record(z.string(), z.unknown()), remote_host: z.string().optional(), remote_model: z.string().optional() }).safeParse(show);
-      if (!model.success || !Object.keys(model.data.model_info).length || model.data.remote_host || model.data.remote_model) throw new ProviderError('Ollama model is not confirmed local');
+      await confirmLocalOllamaModel(settings.model, signal, transport);
       const raw = await postJson('http://127.0.0.1:11434/api/chat', {
         model: settings.model, messages, stream: false, format: outputSchema, think: false,
         options: { num_predict: maxOutputTokens, num_ctx: 8192, temperature: 0 },

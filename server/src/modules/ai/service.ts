@@ -7,7 +7,7 @@ import { aiActions, scans, deletedScanAiUsage } from '../../db/schema/index.js';
 import type { Config } from '../../config/index.js';
 import { InputError } from '../projects/source.js';
 import { executeApprovedTool, findingContext, safeAssessment } from './context.js';
-import { createProvider, costMicros, estimatedInputTokens, getProviderSettings, ProviderError } from './providers.js';
+import { createProvider, costMicros, estimatedInputTokens, getProviderSettings, ProviderError, ollamaAvailability } from './providers.js';
 import type { AiProvider, ProviderSettings } from './providers.js';
 import { retrieveMemory } from '../memory/service.js';
 
@@ -19,11 +19,12 @@ export class AiService {
   private stopped = false;
   constructor(private database: AppDatabase, private config: Config, private provider: AiProvider = createProvider(config)) {}
 
-  settings() {
-    const providers = (['openai', 'ollama'] as const).map(id => {
+  async settings() {
+    const providers = await Promise.all((['openai', 'ollama'] as const).map(async id => {
       const settings = getProviderSettings(this.config, id);
-      return { id, available: !!settings, model: settings?.model ?? null, external: id === 'openai' };
-    });
+      const reason = !settings ? 'Provider disabled or not fully configured' : id === 'ollama' ? await ollamaAvailability(settings) : null;
+      return { id, available: reason === null, model: settings?.model ?? null, external: id === 'openai', reason };
+    }));
     const { scanTokens, dailyTokens, dailyCostMicros, maxOutputTokens } = this.config.ai;
     return { providers, perScanTokens: scanTokens, dailyTokens, dailyCostMicros, maxOutputTokens };
   }

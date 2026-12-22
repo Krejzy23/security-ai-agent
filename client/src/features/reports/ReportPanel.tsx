@@ -6,6 +6,7 @@ import {
   severityBreakdown,
 } from "../../components/charts";
 import type { ReportSummary } from "@appsec/shared";
+import { ScanGatePanel } from "../security-policies/SecurityPolicies";
 import { reportApi } from "../../lib/audit";
 import {
   Badge,
@@ -24,10 +25,12 @@ export function ReportPanel({
   scanId,
   revision,
   onOpenFinding,
+  onPolicies,
 }: {
   scanId: string;
   revision: number;
   onOpenFinding?: OpenFinding;
+  onPolicies?: (projectId: string) => void;
 }) {
   const [summary, setSummary] = useState<ReportSummary | null>(null);
   const [error, setError] = useState("");
@@ -194,6 +197,14 @@ export function ReportPanel({
           </div>
         )}
       </Panel>
+      {summary && (
+        <ScanGatePanel
+          scanId={scanId}
+          revision={revision}
+          onOpenFinding={onOpenFinding}
+          onPolicies={onPolicies}
+        />
+      )}
       {summary && (
         <>
           <Panel

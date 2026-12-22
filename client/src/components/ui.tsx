@@ -88,6 +88,9 @@ export function ErrorNotice({ message }: { message?: string }) {
   );
 }
 const statusClass: Record<string, string> = {
+  passed: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
+  unevaluated: "border-amber-500/25 bg-amber-500/10 text-amber-300",
+  pending: "border-blue-500/25 bg-blue-500/10 text-blue-300",
   completed: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
   running: "border-cyan-500/25 bg-cyan-500/10 text-cyan-300",
   queued: "border-blue-500/25 bg-blue-500/10 text-blue-300",

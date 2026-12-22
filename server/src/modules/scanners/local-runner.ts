@@ -43,7 +43,7 @@ export function executeLocal(id: LocalScanner, executable: string, operation: 'v
       cwd: directory, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: { PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin', HOME: directory, TMPDIR: directory,
         XDG_CONFIG_HOME: directory, XDG_CACHE_HOME: directory, SEMGREP_SEND_METRICS: 'off', SEMGREP_ENABLE_VERSION_CHECK: '0',
-        PYTHONNOUSERSITE: '1', NO_COLOR: '1', SSL_CERT_FILE: '/etc/ssl/cert.pem', SEMGREP_LOG_FILE: '/dev/null' },
+        PYTHONNOUSERSITE: '1', NO_COLOR: '1', SSL_CERT_FILE: process.platform === 'linux' ? '/etc/ssl/certs/ca-certificates.crt' : '/etc/ssl/cert.pem', SEMGREP_LOG_FILE: '/dev/null' },
     });
     const output: Buffer[] = [];
     let bytes = 0;

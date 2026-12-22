@@ -1,4 +1,6 @@
+import { workflowExportSchema, ciHistorySchema, ciRecordSchema, type CiWorkflowInput, type CiResult } from '@appsec/shared';
 import { z } from 'zod';
+import { securityPolicySchema, policyHistorySchema, scanGateSchema, gateHistorySchema, gateEvaluationSchema, type SecurityPolicyInput } from '@appsec/shared';
 import { cveMonitorSchema, cveScheduleSchema, type CveScheduleInput } from '@appsec/shared';
 import { vulnerabilityInventorySchema, vulnerabilityDetailSchema, workflowSchema, bulkWorkflowResultSchema, assetRiskSchema, type WorkflowInput, type BulkWorkflowInput, type AssetCriticality } from '@appsec/shared';
 import { errorResponseSchema, projectSchema, scanSchema, scanDetailSchema, findingSchema, scannerIdSchema, aiActionSchema, aiSettingsSchema, aiUsageSchema, memoryEntrySchema, evaluationSchema, reportSummarySchema } from '@appsec/shared';
@@ -115,4 +117,18 @@ export const cveApi = {
   enable: (input: CveScheduleInput) => data('/cve-monitor/schedules', cveScheduleSchema, 'POST', input),
   pause: (id: string) => data(`/cve-monitor/schedules/${id}/pause`, cveScheduleSchema, 'POST', {}),
   read: (id: string) => data(`/cve-monitor/alerts/${id}/read`, unreadCveSchema, 'POST', {}),
+};
+
+export const securityApi = {
+  policies: (projectId: string, offset = 0) => data(`/security-policies/${projectId}?offset=${offset}`, policyHistorySchema),
+  savePolicy: (projectId: string, input: SecurityPolicyInput) => data(`/security-policies/${projectId}`, securityPolicySchema, 'POST', input),
+  gate: (scanId: string) => data(`/security-gates/scans/${scanId}`, scanGateSchema),
+  evaluate: (scanId: string, policyId: string) => data(`/security-gates/scans/${scanId}/evaluate`, gateEvaluationSchema, 'POST', { policyId }),
+  history: (offset = 0) => data(`/security-gates?offset=${offset}`, gateHistorySchema),
+};
+
+export const githubActionsApi = {
+  workflow: (projectId: string, input: CiWorkflowInput) => data(`/github-actions/${projectId}/workflow`, workflowExportSchema, 'POST', input),
+  history: (projectId: string, offset = 0) => data(`/github-actions/${projectId}/history?offset=${offset}`, ciHistorySchema),
+  importResult: (projectId: string, result: CiResult) => data(`/github-actions/${projectId}/history`, ciRecordSchema, 'POST', result),
 };

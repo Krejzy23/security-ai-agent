@@ -307,10 +307,17 @@ export function AiPanel({
           ))}
         </div>
       )}
-      {settings && available.length === 0 && (
+      {settings && settings.providers.some(item => item.model && !item.available) && (
+        <div className="flex flex-wrap items-center gap-3 rounded border border-slate-700 p-3 text-sm text-slate-400">
+          {settings.providers.filter(item => item.model && !item.available).map(item => (
+            <p key={item.id}>{item.id} · {item.model}: {item.reason ?? 'Unavailable'}</p>
+          ))}
+          <button type="button" className={secondary} onClick={() => setRefresh(value => value + 1)}>Check availability</button>
+        </div>
+      )}
+      {settings && available.length === 0 && settings.providers.every(item => !item.model) && (
         <p className="text-sm text-slate-400">
-          AI providers are disabled. Configure OpenAI or local Ollama on the
-          server to enable assessments.
+          Configure OpenAI or local Ollama on the server to enable assessments.
         </p>
       )}
       {available.length > 0 && findings.length > 0 && (

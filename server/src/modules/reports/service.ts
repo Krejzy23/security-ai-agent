@@ -1,15 +1,13 @@
-import { and, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { AppDatabase } from '../../db/client.js';
 import type { Config } from '../../config/index.js';
 import { aiActions, findings, projects, scans, scannerRuns } from '../../db/schema/index.js';
 import { InputError } from '../projects/source.js';
+import { comparableRuns, hasCompleteChecks, previousTerminalScan } from '../scans/comparison.js';
+import { SecurityPolicyService } from '../security-policies/service.js';
 import { redactText } from '../ai/context.js';
 
 type ReportFinding = ReturnType<ReportService['findingRows']>[number];
-
-function hasCompleteChecks(run: typeof scannerRuns.$inferSelect) {
-  return run.status === 'completed' && (run.summary?.exceptions ?? 0) === 0;
-}
 
 export class ReportService {
   constructor(private database: AppDatabase, private config: Config) {}
@@ -45,21 +43,14 @@ export class ReportService {
     }));
   }
   private compare(scan: typeof scans.$inferSelect, current: ReportFinding[], runs: ReturnType<ReportService['runRows']>) {
-    const previous = this.database.db.select().from(scans).where(and(eq(scans.projectId, scan.projectId),
-      eq(scans.mode, scan.mode),
-      scan.sourceBranch === null ? isNull(scans.sourceBranch) : eq(scans.sourceBranch, scan.sourceBranch),
-      or(lt(scans.createdAt, scan.createdAt), and(eq(scans.createdAt, scan.createdAt), sql`scans.rowid < (select rowid from scans where id = ${scan.id})`)),
-      inArray(scans.status, ['completed', 'failed', 'cancelled'])))
-      .orderBy(desc(scans.createdAt), sql`scans.rowid desc`).limit(1).get();
+    const previous = previousTerminalScan(this.database, scan);
     if (!previous || scan.mode !== 'static') return null;
     const oldRuns = this.runRows(previous.id);
     const scannerIds = [...new Set([...runs, ...oldRuns].map(run => run.scannerId))].sort();
     const comparableScanners = scannerIds.filter(id => {
       const before = oldRuns.filter(run => run.scannerId === id);
       const after = runs.filter(run => run.scannerId === id);
-      return before.length === 1 && after.length === 1 && hasCompleteChecks(before[0]!) && hasCompleteChecks(after[0]!) &&
-        before[0]!.version !== null && before[0]!.version === after[0]!.version &&
-        (before[0]!.summary?.adapterRevision ?? 1) === (after[0]!.summary?.adapterRevision ?? 1);
+      return before.length === 1 && after.length === 1 && comparableRuns(before[0]!, after[0]!);
     });
     const excludedScanners = scannerIds.filter(id => !comparableScanners.includes(id));
     const key = (finding: ReportFinding) => JSON.stringify([finding.scannerId, finding.fingerprint]);
@@ -104,6 +95,7 @@ export class ReportService {
       counts, scannerRuns: runs.map(run => ({ id: run.id, scannerId: this.text(run.scannerId), version: this.nullable(run.version),
         status: run.status, findingCount: run.status === 'completed' ? findingCounts.get(run.id) ?? 0 : null, startedAt: run.startedAt, finishedAt: run.finishedAt, safeError: this.nullable(run.safeError), summary: run.summary })),
       findings: rows, comparison: this.compare(scan, rows, runs), aiAssessments: assessments,
+      securityGate: new SecurityPolicyService(this.database).gate(scan.id),
       limitations: ['Scanner-reported findings require review. Missing results from failed or skipped scanners are not evidence of security.',
         'Finding counts retain scanner provenance; different scanners may report the same underlying issue.',
         'Comparison tracks scanner fingerprints with matching completed scanner versions and adapter revisions; runs with check exceptions are excluded. Findings not observed again are not verified fixes.',
@@ -138,6 +130,12 @@ export function renderMarkdown(report: ScanReport) {
     '## Summary', '', `Total reported findings: ${report.counts.total}`, '',
     '| Severity | Count |', '| --- | ---: |', ...Object.entries(report.counts.severity).map(([key, count]) => `| ${m(key)} | ${count} |`), '',
     '| Human verdict | Count |', '| --- | ---: |', ...Object.entries(report.counts.review).map(([key, count]) => `| ${m(key)} | ${count} |`), '',
+    '## Security Gate', '', `Status: ${m(report.securityGate.state)}`,
+    ...report.securityGate.evaluations.flatMap(evaluation => [
+      `- Policy v${evaluation.policy.version} (${m(evaluation.origin)}): ${m(evaluation.result.outcome)} · ${m(evaluation.evaluatedAt)}`,
+      ...(evaluation.result.baselineScanId ? [`  - Baseline: ${m(evaluation.result.baselineScanId)}`] : []),
+      ...evaluation.result.checks.map(item => `  - ${m(item.label)}: ${m(item.outcome)} — ${m(item.detail)}`),
+    ]), '',
     '## Scanner runs', '', '| Scanner | Version | Status | Reported | Checks | Exceptions | Error |', '| --- | --- | --- | ---: | ---: | ---: | --- |',
     ...report.scannerRuns.map(run => `| ${m(run.scannerId)} | ${m(run.version)} | ${m(run.status)} | ${m(run.findingCount)} | ${m(run.summary?.checked ?? null)} | ${m(run.summary?.exceptions ?? null)} | ${m(run.safeError)} |`), '',
     ...report.scannerRuns.filter(run => run.scannerId === 'mobsf-dynamic' && run.summary).flatMap(run => [

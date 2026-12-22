@@ -20,6 +20,11 @@ import {
   VulnerabilityManagement,
   CveMonitoring,
 } from "../vulnerabilities/VulnerabilityViews";
+import {
+  SecurityPoliciesPage,
+  SecurityGatesPage,
+} from "../security-policies/SecurityPolicies";
+import { GitHubActionsPage } from "../github-actions/GitHubActionsPage";
 import { ReportPanel } from "../reports/ReportPanel";
 import { AiPanel } from "../ai/AiPanel";
 import { MemoryPanel } from "../memory/MemoryPanel";
@@ -127,6 +132,32 @@ export function AuditWorkspace({
           navigate={navigate}
         />
       );
+    case "policies":
+      return (
+        <SecurityPoliciesPage
+          key={route.projectId ?? "policies"}
+          projects={projects}
+          initialProject={route.projectId}
+          revision={revision}
+          navigate={navigate}
+          refresh={refresh}
+        />
+      );
+    case "gates":
+      return (
+        <SecurityGatesPage
+          key={`${route.projectId}:${route.scanId}`}
+          projects={projects}
+          scans={scans}
+          initialProject={route.projectId}
+          initialScan={route.scanId}
+          revision={revision}
+          navigate={navigate}
+          onOpenFinding={openFinding}
+        />
+      );
+    case "githubActions":
+      return <GitHubActionsPage projects={projects} navigate={navigate} initialProject={route.projectId} key={route.projectId ?? "ci"} />;
     case "history":
       return (
         <Panel
@@ -215,6 +246,7 @@ export function AuditWorkspace({
           onDelete={removeScan}
           onVulnerabilities={() => navigate("vulnerabilities", scanParams)}
           onOpenFinding={openFinding}
+          onPolicies={(projectId) => navigate("policies", { projectId })}
         />
       ) : isActive(detail) ? (
         <Panel>
@@ -239,6 +271,7 @@ export function AuditWorkspace({
           scanId={selected}
           revision={revision}
           onOpenFinding={openFinding}
+          onPolicies={(projectId) => navigate("policies", { projectId })}
         />
       ) : page === "vulnerabilities" ? (
         <FindingsPage

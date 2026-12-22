@@ -1,7 +1,7 @@
 import { sqliteTable, text, integer, real, index, uniqueIndex, check } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
 import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core';
-import type { Workflow, AssetCriticality, AiAssessment, AiProviderId, AiTool } from '@appsec/shared';
+import type { Workflow, AssetCriticality, AiAssessment, AiProviderId, AiTool, SecurityPolicyConfig, GateResult, CiResult } from '@appsec/shared';
 
 export const projects = sqliteTable('projects', {
   id: text('id').primaryKey(),
@@ -225,3 +225,35 @@ export const cveObservations = sqliteTable('cve_observations', {
   uniqueIndex('cve_observation_identity_idx').on(table.scheduleId, table.cve, table.packageName),
   index('cve_observation_alert_idx').on(table.alerted, table.readAt, table.firstSeen),
 ]);
+
+export const securityPolicies = sqliteTable('security_policies', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => projects.id),
+  version: integer('version').notNull(),
+  enabled: integer('enabled', { mode: 'boolean' }).notNull(),
+  config: text('config', { mode: 'json' }).$type<SecurityPolicyConfig>().notNull(),
+  createdAt: text('created_at').notNull(),
+}, table => [uniqueIndex('security_policy_version_idx').on(table.projectId, table.version), check('security_policy_version', sql`${table.version} > 0`)]);
+
+export const scanPolicyBindings = sqliteTable('scan_policy_bindings', {
+  scanId: text('scan_id').primaryKey().references(() => scans.id, { onDelete: 'cascade' }),
+  policyId: text('policy_id').notNull().references(() => securityPolicies.id),
+});
+
+export const securityGateEvaluations = sqliteTable('security_gate_evaluations', {
+  id: text('id').primaryKey(),
+  scanId: text('scan_id').notNull().references(() => scans.id, { onDelete: 'cascade' }),
+  policyId: text('policy_id').notNull().references(() => securityPolicies.id),
+  origin: text('origin', { enum: ['automatic', 'manual'] }).notNull(),
+  evaluatedAt: text('evaluated_at').notNull(),
+  result: text('result', { mode: 'json' }).$type<GateResult>().notNull(),
+}, table => [uniqueIndex('security_gate_scan_policy_idx').on(table.scanId, table.policyId), index('security_gate_history_idx').on(table.evaluatedAt), check('security_gate_origin', sql`${table.origin} in ('automatic','manual')`)]);
+
+export const ciRunImports = sqliteTable('ci_run_imports', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => projects.id),
+  runId: text('run_id').notNull(),
+  runAttempt: text('run_attempt').notNull(),
+  importedAt: text('imported_at').notNull(),
+  result: text('result', { mode: 'json' }).$type<CiResult>().notNull(),
+}, table => [uniqueIndex('ci_import_run_idx').on(table.projectId, table.runId, table.runAttempt), index('ci_import_history_idx').on(table.projectId, table.importedAt)]);

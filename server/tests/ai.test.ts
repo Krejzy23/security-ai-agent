@@ -6,7 +6,7 @@ import { applyMigrations } from '../src/db/migration.js';
 import { aiActions, findings, projects, scannerRuns, scans } from '../src/db/schema/index.js';
 import { parseConfig } from '../src/config/index.js';
 import { AiService } from '../src/modules/ai/service.js';
-import { createProvider, getProviderSettings } from '../src/modules/ai/providers.js';
+import { createProvider, getProviderSettings, ollamaAvailability } from '../src/modules/ai/providers.js';
 import type { AiProvider } from '../src/modules/ai/providers.js';
 import { createApp } from '../src/app.js';
 import pino from 'pino';
@@ -61,9 +61,9 @@ describe('approved AI workflow', () => {
   });
   afterEach(async () => { await service.shutdown(); database.close(); });
 
-  it('is disabled by default and creates only sanitized, scoped metadata without calling the provider', () => {
+  it('is disabled by default and creates only sanitized, scoped metadata without calling the provider', async () => {
     const disabled = new AiService(database, parseConfig({}), { generate });
-    expect(disabled.settings().providers.every(provider => !provider.available)).toBe(true);
+    expect((await disabled.settings()).providers.every(provider => !provider.available)).toBe(true);
     expect(() => disabled.draft(scanId, findingId, 'openai')).toThrow('disabled');
     expect(() => service.draft(otherScanId, findingId, 'ollama')).toThrow('not part of this scan');
     const draft = service.draft(scanId, findingId, 'openai');
@@ -209,6 +209,18 @@ describe('provider adapters with mocked HTTP transport', () => {
     await expect(provider.generate(getProviderSettings(config, 'ollama')!, '{}', 768, signal)).rejects.toThrow('not confirmed local');
     expect(transport).toHaveBeenCalledTimes(3);
     expect(getProviderSettings(parseConfig({ AI_OLLAMA_ENABLED: 'true', AI_OLLAMA_MODEL: 'model:cloud' }), 'ollama')).toBeNull();
+  });
+  it('checks a local Ollama model without inference and reports unreachable and remote models safely', async () => {
+    const settings = getProviderSettings(config, 'ollama')!;
+    const transport = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ model_info: { architecture: 'test' } })))
+      .mockRejectedValueOnce(new Error('private connection details'))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ model_info: { architecture: 'test' }, remote_model: 'cloud' })));
+    expect(await ollamaAvailability(settings, transport)).toBeNull();
+    expect(await ollamaAvailability(settings, transport)).toContain('unavailable');
+    expect(await ollamaAvailability(settings, transport)).toBe('Ollama model is not confirmed local');
+    expect(transport.mock.calls.map(call => call[0])).toEqual(Array(3).fill('http://127.0.0.1:11434/api/show'));
+    expect(transport.mock.calls[0]?.[1]).toMatchObject({ redirect: 'error', body: JSON.stringify({ model: settings.model }) });
   });
   it('rejects invalid or oversized provider output without exposing raw error bodies', async () => {
     const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response('SYNTHETIC_SECRET', { status: 500 }))

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { scanGateSchema } from './security-policy.js';
 
 const counts = z.object({
   total: z.number(),
@@ -29,6 +30,7 @@ export const reportSummarySchema = z.object({
     inputTokens: z.number().nullable(), outputTokens: z.number().nullable(), estimatedCostMicros: z.number().nullable(),
     suggestedPriority: z.string().nullable(),
   })),
+  securityGate: scanGateSchema.optional(),
   limitations: z.array(z.string()),
 });
 export type ReportSummary = z.infer<typeof reportSummarySchema>;

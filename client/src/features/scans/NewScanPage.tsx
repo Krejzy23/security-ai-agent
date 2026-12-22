@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CheckCircle2, Play, ShieldCheck } from "lucide-react";
-import type { ScannerId } from "@appsec/shared";
+import type { ScannerId, SecurityPolicy } from "@appsec/shared";
 import type { Project, Scanner } from "../../lib/audit";
-import { auditApi } from "../../lib/audit";
+import { auditApi, securityApi } from "../../lib/audit";
 import {
   Badge,
   EmptyState,
@@ -36,15 +36,50 @@ export function NewScanPage({
   onAddAsset: () => void;
 }) {
   const [projectId, setProjectId] = useState(initialProject ?? "");
-  const [selected, setSelected] = useState<ScannerId[]>([initialScanner ?? "npm-audit"]);
+  const [selected, setSelected] = useState<ScannerId[]>([
+    initialScanner ?? "npm-audit",
+  ]);
   const [branch, setBranch] = useState<string | undefined>(initialBranch);
   const [network, setNetwork] = useState(false);
   const [githubConsent, setGithubConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const project = projects.find((item) => item.id === projectId) ?? projects[0];
+  const [policy, setPolicy] = useState<SecurityPolicy | null>();
+  const [policyError, setPolicyError] = useState("");
+  const activeProjectId = project?.id;
+  useEffect(() => {
+    let disposed = false;
+    setPolicy(undefined);
+    setPolicyError("");
+    if (activeProjectId)
+      void securityApi
+        .policies(activeProjectId)
+        .then((result) => {
+          if (!disposed)
+            setPolicy(result.current?.enabled ? result.current : null);
+        })
+        .catch(() => {
+          if (!disposed)
+            setPolicyError("Could not load active security policy.");
+        });
+    return () => {
+      disposed = true;
+    };
+  }, [activeProjectId]);
   const enabled = selected.filter((id) =>
     scanners.some((scanner) => scanner.id === id && scanner.available),
+  );
+  const requiredByPolicy = policy
+    ? [
+        ...new Set([
+          ...policy.config.requiredScanners,
+          ...(policy.config.blockSecrets ? ["gitleaks" as const] : []),
+        ]),
+      ]
+    : [];
+  const missingRequired = requiredByPolicy.filter(
+    (id) => !enabled.includes(id),
   );
   const requiresNetwork = enabled.some((id) =>
     scanners.some((scanner) => scanner.id === id && scanner.networkRequired),
@@ -149,7 +184,11 @@ export function NewScanPage({
                 return (
                   <label
                     key={scanner.id}
-                    className={`flex items-start gap-3 rounded-lg border p-3 ${checked ? "border-teal-400/50 bg-teal-400/5" : "border-slate-700"} ${scanner.available ? "cursor-pointer" : "opacity-55"}`}
+                    className={`flex items-start gap-3 rounded-lg border p-3 ${
+                      checked
+                        ? "border-teal-400/50 bg-teal-400/5"
+                        : "border-slate-700"
+                    } ${scanner.available ? "cursor-pointer" : "opacity-55"}`}
                   >
                     <input
                       className="mt-1"
@@ -214,6 +253,65 @@ export function NewScanPage({
             <ShieldCheck size={18} className="shrink-0" /> Only approved sources
             are scanned. No target code is executed.
           </div>
+          {policyError && (
+            <p className="text-xs text-amber-300">{policyError}</p>
+          )}
+          {policy && (
+            <div className="space-y-2 rounded-lg border border-slate-700 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <strong className="text-sm">
+                  Security policy v{policy.version}
+                </strong>
+                <Badge value="enabled" />
+              </div>
+              <p className="text-xs text-slate-400">
+                {policy.config.findingScope === "new"
+                  ? "New findings"
+                  : "All findings"}{" "}
+                ·{" "}
+                {requiredByPolicy.length
+                  ? `Required: ${requiredByPolicy
+                      .map((id) => scannerNames[id])
+                      .join(", ")}`
+                  : "No required scanners"}
+              </p>
+              {missingRequired.length > 0 && (
+                <>
+                  <p className="text-xs text-amber-300">
+                    Missing required scanners:{" "}
+                    {missingRequired.map((id) => scannerNames[id]).join(", ")}.
+                    The scan can run, but its gate will fail.
+                  </p>
+                  <button
+                    className={secondary}
+                    disabled={
+                      !missingRequired.some((id) =>
+                        scanners.some(
+                          (scanner) => scanner.id === id && scanner.available,
+                        ),
+                      )
+                    }
+                    onClick={() => {
+                      setSelected((previous) => [
+                        ...new Set([
+                          ...previous,
+                          ...missingRequired.filter((id) =>
+                            scanners.some(
+                              (scanner) =>
+                                scanner.id === id && scanner.available,
+                            ),
+                          ),
+                        ]),
+                      ]);
+                      setNetwork(false);
+                    }}
+                  >
+                    Select available required scanners
+                  </button>
+                </>
+              )}
+            </div>
+          )}
           {requiresNetwork && (
             <label className="flex items-start gap-2">
               <input

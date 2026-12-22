@@ -4,7 +4,7 @@ import type { AiService } from './service.js';
 
 export function aiRoutes(service: AiService) {
   const router = Router();
-  router.get('/settings', (_req, res) => { res.json({ data: service.settings() }); });
+  router.get('/settings', async (_req, res) => { res.json({ data: await service.settings() }); });
   router.get('/scans/:id', (req, res) => { res.json({ data: service.list(req.params.id) }); });
   router.get('/scans/:id/usage', (req, res) => { res.json({ data: service.usage(req.params.id) }); });
   router.post('/drafts', (req, res) => {

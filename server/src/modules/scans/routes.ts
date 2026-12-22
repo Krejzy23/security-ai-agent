@@ -9,13 +9,16 @@ import { approvedProject, InputError } from '../projects/source.js';
 import { approvedRepository } from '../projects/github.js';
 import { scannerRegistry } from '../scanners/registry.js';
 import type { ScanService } from './service.js';
-import { registerProjectSchema, startScanSchema, workflowInputSchema, bulkWorkflowSchema, vulnerabilityIdSchema, assetCriticalitySchema, cveScheduleInputSchema } from '@appsec/shared';
+import { registerProjectSchema, startScanSchema, workflowInputSchema, bulkWorkflowSchema, vulnerabilityIdSchema, assetCriticalitySchema, cveScheduleInputSchema, securityPolicyInputSchema, ciWorkflowInputSchema, ciResultSchema } from '@appsec/shared';
 import { aiRoutes } from '../ai/routes.js';
 import { AiService } from '../ai/service.js';
 import { memoryRoutes } from '../memory/routes.js';
 import { MemoryService } from '../memory/service.js';
 import { VulnerabilityService } from '../vulnerabilities/service.js';
 import { CveMonitorService } from '../cve-monitor/service.js';
+import { SecurityPolicyService } from '../security-policies/service.js';
+import { CiHistory } from '../github-actions/history.js';
+import { exportWorkflow } from '../github-actions/workflow.js';
 import { ReportService, renderMarkdown } from '../reports/service.js';
 
 export function auditRoutes(config: Config, database: AppDatabase, service: ScanService, ai = new AiService(database, config), monitor = new CveMonitorService(database, config, service)) {
@@ -30,7 +33,7 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   });
   router.use((req, res, next) => {
     // Unknown routes retain the generic API 404 behavior.
-    if (!/^\/(projects|scanners|scans|ai|memory|vulnerabilities|cve-monitor)(\/|$)/.test(req.path)) { next(); return; }
+    if (!/^\/(projects|scanners|scans|ai|memory|vulnerabilities|cve-monitor|security-policies|security-gates|github-actions)(\/|$)/.test(req.path)) { next(); return; }
     const provided = req.get('authorization') ?? '';
     const expected = `Bearer ${token}`;
     if (Buffer.byteLength(provided) !== Buffer.byteLength(expected) || !timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) {
@@ -90,6 +93,34 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   });
   router.put('/vulnerabilities/:id', (req, res) => {
     res.json({ data: vulnerabilities.update(vulnerabilityIdSchema.parse(req.params.id), workflowInputSchema.parse(req.body)) });
+  });
+  const policies = new SecurityPolicyService(database);
+  router.get('/security-policies/:projectId', (req, res) => {
+    const offset = z.coerce.number().int().min(0).max(1000000).default(0).parse(req.query.offset);
+    res.json({ data: policies.policies(z.uuid().parse(req.params.projectId), offset) });
+  });
+  router.post('/security-policies/:projectId', (req, res) => {
+    res.status(201).json({ data: policies.savePolicy(z.uuid().parse(req.params.projectId), securityPolicyInputSchema.parse(req.body)) });
+  });
+  router.post('/github-actions/:projectId/workflow', (req, res) => {
+    res.json({ data: exportWorkflow(database, config, z.uuid().parse(req.params.projectId), ciWorkflowInputSchema.parse(req.body)) });
+  });
+  const ciHistory = new CiHistory(database, config);
+  router.get('/github-actions/:projectId/history', (req, res) => {
+    const offset = z.coerce.number().int().min(0).max(1000000).default(0).parse(req.query.offset);
+    res.json({ data: ciHistory.list(z.uuid().parse(req.params.projectId), offset) });
+  });
+  router.post('/github-actions/:projectId/history', (req, res) => {
+    res.status(201).json({ data: ciHistory.import(z.uuid().parse(req.params.projectId), ciResultSchema.parse(req.body)) });
+  });
+  router.get('/security-gates', (req, res) => {
+    const offset = z.coerce.number().int().min(0).max(1000000).default(0).parse(req.query.offset);
+    res.json({ data: policies.history(offset) });
+  });
+  router.get('/security-gates/scans/:id', (req, res) => { res.json({ data: policies.gate(z.uuid().parse(req.params.id)) }); });
+  router.post('/security-gates/scans/:id/evaluate', (req, res) => {
+    const input = z.object({ policyId: z.uuid() }).strict().parse(req.body);
+    res.json({ data: policies.evaluate(z.uuid().parse(req.params.id), input.policyId) });
   });
   const reports = new ReportService(database, config);
   router.get('/scans/:id/report', (req, res) => {

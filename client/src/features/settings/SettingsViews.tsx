@@ -328,6 +328,7 @@ export function SettingsPage({
                     {provider.model ?? "Not configured"} ·{" "}
                     {provider.external ? "Cloud" : "Local"}
                   </p>
+                  {provider.reason && <p className="mt-2 text-xs text-slate-400">{provider.reason}</p>}
                 </div>
               ))}
             </div>

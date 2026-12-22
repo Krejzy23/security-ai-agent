@@ -10,12 +10,14 @@ import { normalizeAudit } from '../scanners/npm-audit.js';
 import { runLocalScanner } from '../scanners/local-runner.js';
 import { isLabScanner } from '@appsec/shared';
 import type { ScannerId } from '@appsec/shared';
+import { SecurityPolicyService } from '../security-policies/service.js';
 import { labTarget, runLabScanner } from '../lab/runner.js';
 
 export class ScanService {
   private active = new Map<string, AbortController>();
   private pending: string[] = [];
   private stopped = false;
+  private get gates() { return new SecurityPolicyService(this.database); }
   constructor(private database: AppDatabase, private config: Config, private audit = auditProject, private local = runLocalScanner, private source = withScanSource, private lab = runLabScanner) {}
 
   recover() {
@@ -24,6 +26,7 @@ export class ScanService {
       tx.update(scannerRuns).set({ status: 'failed', safeError: 'Server restarted during scan', finishedAt: now }).where(inArray(scannerRuns.status, ['queued', 'running'])).run();
       tx.update(scans).set({ status: 'failed', finishedAt: now }).where(inArray(scans.status, ['queued', 'running'])).run();
     });
+    this.gates.recover();
   }
   list() { return this.database.db.select().from(scans).orderBy(desc(scans.createdAt)).limit(200).all(); }
   get(id: string) {
@@ -64,6 +67,7 @@ export class ScanService {
       tx.insert(scans).values({ id, projectId, mode: lab ?? 'static', status: 'queued', selectedScanners: selected, sourceBranch, createdAt: new Date().toISOString() }).run();
       for (const scannerId of selected) tx.insert(scannerRuns).values({ id: randomUUID(), scanId: id, scannerId, status: 'queued' }).run();
       if (monitorRunId) tx.update(cveMonitorRuns).set({ scanId: id, status: 'queued' }).where(eq(cveMonitorRuns.id, monitorRunId)).run();
+      if (!lab) this.gates.bind(id, projectId);
     });
     this.pending.push(id);
     this.pump();
@@ -76,9 +80,14 @@ export class ScanService {
     const controller = new AbortController();
     this.active.set(id, controller);
     void this.run(id, controller.signal).finally(() => {
+      this.evaluateGate(id);
       this.active.delete(id);
       this.pump();
     });
+  }
+  private evaluateGate(id: string) {
+    try { this.gates.evaluateBound(id); }
+    catch { console.error('Security gate evaluation could not be persisted'); }
   }
   private async run(id: string, signal: AbortSignal) {
     const scan = this.get(id);
@@ -150,6 +159,7 @@ export class ScanService {
     if (scan.status === 'queued') {
       this.pending = this.pending.filter(value => value !== id);
       this.finish(id, 'cancelled', null);
+      this.evaluateGate(id);
     } else if (scan.status === 'running') this.active.get(id)?.abort();
     return this.get(id);
   }
@@ -198,7 +208,7 @@ export class ScanService {
   }
   async shutdown() {
     this.stopped = true;
-    for (const id of this.pending.splice(0)) this.finish(id, 'cancelled', null);
+    for (const id of this.pending.splice(0)) { this.finish(id, 'cancelled', null); this.evaluateGate(id); }
     for (const controller of this.active.values()) controller.abort();
     while (this.active.size) await new Promise(resolve => setTimeout(resolve, 25));
   }

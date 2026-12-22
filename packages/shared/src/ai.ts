@@ -27,7 +27,7 @@ export const aiActionSchema = z.object({
 });
 export type AiAction = z.infer<typeof aiActionSchema>;
 export const aiSettingsSchema = z.object({
-  providers: z.array(z.object({ id: aiProviderSchema, available: z.boolean(), model: z.string().nullable(), external: z.boolean() })),
+  providers: z.array(z.object({ id: aiProviderSchema, available: z.boolean(), model: z.string().nullable(), external: z.boolean(), reason: z.string().nullable().optional() })),
   perScanTokens: z.number(), dailyTokens: z.number(), dailyCostMicros: z.number(), maxOutputTokens: z.number(),
 });
 const aiUsageRow = z.object({

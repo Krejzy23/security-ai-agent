@@ -11,12 +11,15 @@ import {
   FileText,
   FolderOpen,
   Gauge,
+  GitBranch,
   History,
   ListPlus,
   ScanLine,
   Settings,
   Shield,
   ShieldAlert,
+  ShieldCheck,
+  ListChecks,
   SlidersHorizontal,
   X,
 } from "lucide-react";
@@ -42,6 +45,14 @@ const groups: { label: string; items: Item[] }[] = [
       { page: "lab", label: "Testing lab", icon: FlaskConical },
       { page: "reports", label: "Reports", icon: FileText },
       { page: "cve", label: "CVE monitor", icon: Activity },
+    ],
+  },
+  {
+    label: "DevSecOps",
+    items: [
+      { page: "policies", label: "Security policies", icon: ListChecks },
+      { page: "gates", label: "Security gates", icon: ShieldCheck },
+      { page: "githubActions", label: "GitHub Actions", icon: GitBranch },
     ],
   },
   {

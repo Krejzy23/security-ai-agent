@@ -408,6 +408,7 @@ export function ScanOverview({
   onDelete,
   onVulnerabilities,
   onOpenFinding,
+  onPolicies,
 }: {
   detail: ScanDetail | null;
   projects: Project[];
@@ -417,6 +418,7 @@ export function ScanOverview({
   onRefresh: () => void;
   onDelete: (id: string) => Promise<void>;
   onVulnerabilities: () => void;
+  onPolicies?: (projectId: string) => void;
   onOpenFinding: (scanId: string, findingId: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -592,6 +594,7 @@ export function ScanOverview({
             scanId={detail.id}
             revision={revision}
             onOpenFinding={onOpenFinding}
+            onPolicies={onPolicies}
           />
           <Panel
             title="Review findings"

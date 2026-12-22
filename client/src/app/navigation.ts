@@ -2,6 +2,7 @@ export const pagePaths = {
   dashboard: '/', assets: '/assets', discovery: '/discovery',
   scans: '/scans', newScan: '/scans/new', history: '/scans/history', vulnerabilities: '/scans/vulnerabilities', management: '/vulnerabilities',
   lab: '/testing-lab', reports: '/reports', cve: '/cve-monitor', ai: '/ai-assistant', memory: '/knowledge-base',
+  policies: '/devsecops/policies', gates: '/devsecops/gates', githubActions: '/devsecops/github-actions',
   configurations: '/configurations', settings: '/settings',
 } as const;
 export type Page = keyof typeof pagePaths;
@@ -37,6 +38,9 @@ export const pageInfo: Record<Page, { title: string; description: string }> = {
   cve: { title: 'CVE monitor', description: 'Monitor reported dependency CVEs and refresh advisory coverage for authorized assets.' },
   ai: { title: 'AI assistant', description: 'Prepare optional, explicitly approved assessments of scanner findings.' },
   memory: { title: 'Knowledge base', description: 'Record human verdicts, test observations and reviewed memory.' },
+  policies: { title: 'Security policies', description: 'Configure and version deterministic scan policies for authorized projects.' },
+  gates: { title: 'Security gates', description: 'Review recorded policy evaluations, required checks and finding limits.' },
+  githubActions: { title: 'GitHub Actions', description: 'Export a pinned security workflow and inspect imported CI gate summaries.' },
   configurations: { title: 'Configurations', description: 'Inspect scanner versions, source constraints and execution requirements.' },
   settings: { title: 'Settings', description: 'Check the local service, AI provider availability and configured budgets.' },
 };
