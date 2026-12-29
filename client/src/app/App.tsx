@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { Bell, Menu, Plus, RefreshCw } from "lucide-react";
 import type { HealthResponse } from "@appsec/shared";
 import { cveApi } from "../lib/audit";
@@ -8,7 +8,7 @@ import { pageInfo, parseRoute, routeHref } from "./navigation";
 import type { Page, RouteParams } from "./navigation";
 import { useWorkspace } from "./useWorkspace";
 import { AuditWorkspace } from "../features/audits/AuditWorkspace";
-import { primary, secondary, ErrorNotice } from "../components/ui";
+import { primary, secondary, ErrorNotice, Loading } from "../components/ui";
 
 export function App() {
   const [route, setRoute] = useState(() => parseRoute(window.location.hash));
@@ -161,15 +161,17 @@ export function App() {
           </div>
           <div className="space-y-5">
             <ErrorNotice message={workspace.dataError} />
-            <AuditWorkspace
-              route={route}
-              workspace={workspace}
-              navigate={navigate}
-              refresh={refresh}
-              revision={revision}
-              health={health}
-              failed={failed}
-            />
+            <Suspense fallback={<Loading />}>
+              <AuditWorkspace
+                route={route}
+                workspace={workspace}
+                navigate={navigate}
+                refresh={refresh}
+                revision={revision}
+                health={health}
+                failed={failed}
+              />
+            </Suspense>
           </div>
         </main>
       </div>

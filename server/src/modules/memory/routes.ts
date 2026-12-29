@@ -11,6 +11,7 @@ export function memoryRoutes(service: MemoryService) {
   });
   router.get('/projects/:id/evaluation', (req, res) => { res.json({ data: service.evaluate(req.params.id) }); });
   router.post('/reviews', (req, res) => { res.status(201).json({ data: service.review(findingReviewSchema.parse(req.body)) }); });
+  router.get('/feedback/:id',(req,res)=>{res.json({data:service.feedbackDetail(z.uuid().parse(req.params.id))});});
   router.post('/feedback', (req, res) => { res.status(201).json({ data: service.feedback(aiFeedbackSchema.parse(req.body)) }); });
   router.post('/notes', (req, res) => { res.status(201).json({ data: service.projectNote(projectNoteSchema.parse(req.body)) }); });
   router.post('/tests', (req, res) => { res.status(201).json({ data: service.testObservation(testObservationSchema.parse(req.body)) }); });

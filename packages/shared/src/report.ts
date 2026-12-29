@@ -13,6 +13,13 @@ const comparisonFinding = z.object({
   relativePath: z.string().nullable(), line: z.number().nullable(), identifiers: z.array(z.string()),
 });
 const comparison = z.object({
+  previousRevision: z.string().nullable(),
+  currentRevision: z.string().nullable(),
+  returningIds: z.array(z.string()),
+  inconclusiveFindings: z.array(comparisonFinding.omit({ fingerprint: true })),
+  coverage: z.array(z.object({
+    scannerId: z.string(), before: z.string().nullable(), after: z.string().nullable(), reason: z.string().nullable(),
+  })),
   previousScanId: z.string(), previousCreatedAt: z.string(), previousBranch: z.string().nullable(), currentBranch: z.string().nullable(), sameBranch: z.boolean(),
   comparableScanners: z.array(z.string()), excludedScanners: z.array(z.string()),
   newCount: z.number(), unchangedCount: z.number(), notObservedCount: z.number(),
@@ -26,6 +33,7 @@ export const comparisonScanOptionsSchema = z.array(z.object({
 }));
 export type ComparisonScanOption = z.infer<typeof comparisonScanOptionsSchema>[number];
 export const reportSummarySchema = z.object({
+  retestOf: z.uuid().nullish(),
   scanId: z.string(), projectName: z.string(), status: z.string(), counts,
   comparison: comparison.nullable(), complete: z.boolean(),
   sourceType: z.enum(['local', 'github']), mode: z.string().default('static'), branch: z.string().nullable(), revision: z.string().nullable(),

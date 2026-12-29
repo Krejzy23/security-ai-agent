@@ -2,12 +2,12 @@ import { and, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { AppDatabase } from '../../db/client.js';
 import { scans, scannerRuns } from '../../db/schema/index.js';
 
-type Run = typeof scannerRuns.$inferSelect;
+type Run = Pick<typeof scannerRuns.$inferSelect, 'status' | 'version' | 'summary'>;
 export function hasCompleteChecks(run: Run) {
   return run.status === 'completed' && (run.summary?.exceptions ?? 0) === 0;
 }
 export function comparableRuns(before: Run, after: Run) {
-  return hasCompleteChecks(before) && hasCompleteChecks(after) && before.version !== null && before.version === after.version &&
+  return hasCompleteChecks(before) && hasCompleteChecks(after) && !!before.version && before.version === after.version &&
     (before.summary?.adapterRevision ?? 1) === (after.summary?.adapterRevision ?? 1);
 }
 export function earlierThan(scan: typeof scans.$inferSelect) {

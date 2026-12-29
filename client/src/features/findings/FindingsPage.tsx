@@ -58,12 +58,14 @@ export function filterFindings(
 }
 
 export function FindingsPage({
+  onRetest,
   findings,
   runs,
   initialFinding,
   onReview,
   onAi,
 }: {
+  onRetest?: () => void;
   findings: Finding[];
   runs: ScanDetail["runs"];
   initialFinding?: string;
@@ -126,6 +128,7 @@ export function FindingsPage({
       </div>
       <Panel
         title="Finding inventory"
+        action={onRetest && <button className={secondary} onClick={onRetest}>Retest scan</button>}
         description="Filter by severity, scanner, category and human review status. Select a row to inspect it."
       >
         <div className="mb-4 grid gap-3 md:grid-cols-2 xl:grid-cols-[minmax(160px,1.8fr)_1fr_1fr_1fr_1fr]">

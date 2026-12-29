@@ -122,6 +122,24 @@ describe('GitHub source manager', () => {
       await vi.waitFor(() => expect(service.get(id).status).toBe('completed'));
       expect(service.get(id)).toMatchObject({ sourceBranch: 'feature/test', sourceRevision: sha, sourceError: null });
       expect(service.get(id).runs[0]?.status).toBe('completed');
+      const retry = (branch: string, consent: boolean, tools: ['semgrep'] | ['npm-audit'], networkConsent = false) =>
+        service.start(projectId, tools, branch, consent, false, false, undefined, undefined, { baselineId: id, networkConsent });
+      await expect(retry('feature/test', false, ['semgrep'])).rejects.toThrow('explicit consent');
+      await expect(retry('main', true, ['semgrep'])).rejects.toThrow('same asset');
+      await expect(retry('feature/test', true, ['npm-audit'])).rejects.toThrow('fresh consent');
+      await expect(retry('feature/test', true, ['npm-audit'], true)).rejects.toThrow('same asset');
+      await expect(service.start(projectId, ['semgrep'], 'feature/test', true, false, false, undefined, undefined,
+        { baselineId: randomUUID(), networkConsent: false })).rejects.toThrow('same asset');
+      expect(service.list()).toHaveLength(1);
+      const other = randomUUID();
+      database.db.insert(projects).values({ id: other, name: 'other', sourceType: 'github', sourceReference: 'other/sample',
+        defaultBranch: 'main', createdAt: now, updatedAt: now }).run();
+      const scope = { baselineId: id, networkConsent: false };
+      await expect(service.start(other, ['semgrep'], 'feature/test', true, false, false, undefined, undefined, scope)).rejects.toThrow('approved');
+      expect(service.list()).toHaveLength(1);
+      const retest = await retry('feature/test', true, ['semgrep']);
+      await vi.waitFor(() => expect(service.get(retest).status).toBe('completed'));
+      expect(service.get(retest)).toMatchObject({ retestOf: id, projectId, sourceBranch: 'feature/test', selectedScanners: ['semgrep'] });
     } finally { await service.shutdown(); database.close(); }
   });
   it('rejects unauthorized GitHub registration and requires consent at the authenticated API', async () => {

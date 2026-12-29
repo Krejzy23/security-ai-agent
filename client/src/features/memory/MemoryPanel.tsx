@@ -7,6 +7,7 @@ import {
 } from "@appsec/shared";
 import type { AiAssessment, Evaluation, MemoryEntry } from "@appsec/shared";
 import type { Finding } from "../../lib/audit";
+import { EvaluationDashboard } from "./EvaluationDashboard";
 import { memoryApi } from "../../lib/audit";
 
 const field =
@@ -312,6 +313,10 @@ export function MemoryPanel({
               {[
                 entry.verdict,
                 entry.rating,
+                entry.explanationRating && `Explanation: ${entry.explanationRating}`,
+                entry.remediationRating && `Suggested fix: ${entry.remediationRating}`,
+                entry.applied != null && (entry.applied ? "Suggestion applied" : "Suggestion not applied"),
+                entry.retestScanId && entry.observation?.replaceAll("_", " "),
                 entry.outcome,
                 entry.expectedPriority &&
                   `Expected priority: ${entry.expectedPriority}`,
@@ -367,6 +372,7 @@ export function MemoryPanel({
         </div>
       </div>
       <div className="space-y-2 border-t border-slate-700 pt-4">
+        {evaluation && <EvaluationDashboard key={projectId} evaluation={evaluation}/>}
         <h4 className="font-semibold">AI priority evaluation</h4>
         <p className="text-xs text-slate-400">
           Agreement with explicit human priority labels, grouped by model and
@@ -394,6 +400,8 @@ export function MemoryPanel({
             </p>
             <div className="mt-2 grid grid-cols-2 gap-2">
               <p>Accuracy: {percent(group.accuracy)}</p>
+              <p>Underestimated high / urgent: {group.underestimated}</p>
+              <p>Abstained: {group.abstained}</p>
               <p>Coverage: {percent(group.coverage)}</p>
               <p>
                 High-priority precision: {percent(group.highPriorityPrecision)}

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { aiApprovalSchema, aiDraftSchema, aiToolApprovalSchema } from '@appsec/shared';
+import { pairRequestSchema, aiApprovalSchema, aiDraftSchema, aiToolApprovalSchema } from '@appsec/shared';
 import type { AiService } from './service.js';
 
 export function aiRoutes(service: AiService) {
@@ -7,6 +7,7 @@ export function aiRoutes(service: AiService) {
   router.get('/settings', async (_req, res) => { res.json({ data: await service.settings() }); });
   router.get('/scans/:id', (req, res) => { res.json({ data: service.list(req.params.id) }); });
   router.get('/scans/:id/usage', (req, res) => { res.json({ data: service.usage(req.params.id) }); });
+  router.post('/pairs',(req,res)=>{res.status(201).json({data:service.preparePair(pairRequestSchema.parse(req.body).labelId)});});
   router.post('/drafts', (req, res) => {
     const input = aiDraftSchema.parse(req.body);
     res.status(201).json({ data: service.draft(input.scanId, input.findingId, input.provider, input.useMemory) });

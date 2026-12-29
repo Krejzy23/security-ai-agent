@@ -40,6 +40,7 @@ function ActionCard({
         <p className="text-xs capitalize text-teal-300">{action.status}</p>
       </div>
       <p className="text-xs text-slate-400">
+        {action.experiment && <strong className="text-teal-300">A/B {action.experiment.pairId.slice(0,8)} · {action.experiment.side === "memory" ? "Historical memory" : "Baseline"} · </strong>}
         {action.provider} · {action.model}{" "}
         {action.tool ? `· approved tool: ${action.tool}` : ""}
         {action.memoryEntryIds.length
@@ -149,7 +150,7 @@ function ActionCard({
               {action.result.limitations}
             </p>
           </div>
-          {action.result.requestedTool && !hasChild && !action.parentId && (
+          {!action.experiment && action.result.requestedTool && !hasChild && !action.parentId && (
             <div className="rounded border border-slate-700 p-3">
               <p className="mb-2">
                 <strong>Suggested local tool:</strong>{" "}
@@ -172,7 +173,7 @@ function ActionCard({
               </button>
             </div>
           )}
-          <AiFeedbackForm action={action} onSaved={onFeedback} />
+          {!action.experiment && <AiFeedbackForm action={action} onSaved={onFeedback} />}
         </div>
       )}
     </article>

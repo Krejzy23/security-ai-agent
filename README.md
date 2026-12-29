@@ -10,11 +10,13 @@ A local-first security workspace for developers who want to follow a finding fro
 
 ![Dashboard showing portfolio totals, finding severity and daily scan activity](docs/screenshots/dashboard-01.jpg)
 
-## How to read a retest
+## How to verify a fix
 
-Suppose a project reported 16 findings on its first scan and seven on its latest scan. The dashboard shows a 56% reduction in reported findings. To decide what to close, compare the two runs and check which tools actually completed. If a scanner failed, its missing results leave a gap in coverage. Review each candidate fix against the original evidence before marking it resolved.
+In **Vulnerabilities**, open a static finding and select **Retest original scan**. The launch form locks the asset, branch and scanner selection. Check the original and installed versions, then renew any required network consent. The retest reads the latest authorized source so you can check your changes.
 
-This distinction drives three parts of the design. Scan history preserves the evidence from each run. Vulnerability management keeps the human decision across runs. Security gates evaluate the recorded evidence against a versioned project policy.
+A fall from 16 to seven findings can hide lost coverage. **Scan comparison** shows which tools finished comparable checks, which findings persisted or returned, and which baseline observations remain unverified. Review the proposed fixes before confirming them. The workflow history links each confirmation to both scans and their recorded commits.
+
+[Fix verification guide](docs/setup.md#fix-verification)
 
 ## Product tour
 
@@ -159,6 +161,11 @@ Schedule dependency checks for approved projects and review new alerts. Check th
 
 ### AI assistant and knowledge base
 
+**Milestone 11 · Evaluation.** In Vulnerabilities, open AI feedback for the selected scan and finding. Confirm or correct the priority and rate the explanation and suggested fix separately. If you applied the suggestion, link a later retest of the original static scan. The server checks project, branch, timing and scanner coverage. A missing finding is an observation, not proof of a fix. Deleting the retest removes its contribution. Only the latest review per assessment counts.
+
+Knowledge Base → AI evaluation shows observational scores and a separate paired comparison. A confirmed priority and an earlier approved match (same project, branch, scanner and fingerprint) are required. Prepare local A/B creates two Ollama drafts. Approve each separately in AI assistant. Both consume the normal budget. Only structured history predating the scan is eligible. Labels, notes and later feedback are excluded from both prompts. Only complete pairs count, once per finding and model under the latest label. No model weights are updated. The model name identifies the configured tag, so keep its version fixed between approvals.
+
+
 Ask for an explanation of a selected finding, review the suggested remediation and record a human verdict. Local Ollama is optional. OpenAI requires explicit consent for data transfer and paid usage. The knowledge base keeps reviewed examples and corrections for later evaluation.
 
 <details>
@@ -223,7 +230,7 @@ Availability depends on installed versions, target compatibility and isolation p
 
 ## Local setup
 
-Use Node.js **22.12 or later within 22.x** and npm **10+**. On macOS, native SQLite compilation may require Xcode Command Line Tools. From the repository root, copy the example configuration on first setup.
+Use Node.js **24.24.0 or later within 24.x** and npm **10+**. On macOS, native SQLite compilation may require Xcode Command Line Tools. From the repository root, copy the example configuration on first setup.
 
 ```sh
 npm ci
@@ -234,8 +241,8 @@ npm run dev
 
 Open [the dashboard](http://127.0.0.1:5173) and check [API health](http://127.0.0.1:4317/api/health). The gallery uses a separate demonstration dataset. A fresh installation starts with an empty workspace.
 
-1. Set `APPROVED_PROJECT_ROOTS` in the root `.env` to a JSON array of exact canonical directories you are authorized to review.
-2. Restart the server and register the matching directory under **Assets**.
+1. Choose how to authorize sources. Keep the default server lists (`APPROVED_PROJECT_ROOTS` and `APPROVED_GITHUB_REPOS`) or opt into local browser approvals with `APPSEC_ASSET_APPROVALS=true` in the root `.env`. Restart after changing configuration.
+2. Open **Assets → Add asset**. With browser approvals enabled, review the exact directory or GitHub repository and branch, confirm permission and approve. [Revocation and upgrade instructions](docs/setup.md#asset-approvals).
 3. Check **Discovery**, then open **New scan** and select an available tool.
 4. Review the scope and any network disclosure before starting. Open **Scans** to check completion and inspect the findings.
 

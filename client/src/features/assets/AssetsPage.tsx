@@ -1,7 +1,7 @@
-import { useState } from "react";
-import { ArrowRight, FolderOpen, Github, Plus, Search } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ArrowRight, FolderOpen, GitFork, Plus, Search } from "lucide-react";
 import { auditApi } from "../../lib/audit";
-import type { Project } from "../../lib/audit";
+import type { AssetPreview, Project } from "../../lib/audit";
 import {
   EmptyState,
   ErrorNotice,
@@ -29,6 +29,45 @@ export function AssetsPage({
   const [authorized, setAuthorized] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [enabled, setEnabled] = useState<boolean>();
+  const [preview, setPreview] = useState<AssetPreview>();
+  const [revoking, setRevoking] = useState<Project>();
+  useEffect(() => {
+    let current = true;
+    auditApi.approvalSettings().then(result => {
+      if (current) setEnabled(result.enabled);
+    }).catch(() => {
+      if (current) setError("Could not load approval settings. Refresh Assets.");
+    });
+    return () => { current = false; };
+  }, []);
+  function clearReview() {
+    setAuthorized(false);
+    setPreview(undefined);
+    setError("");
+  }
+  async function review() {
+    setBusy(true);
+    clearReview();
+    try {
+      setPreview(await auditApi.preview(source === "github"
+        ? { name, sourceType: "github", repository: path, branch }
+        : { name, sourceType: "local", path }));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Cannot review asset");
+    } finally { setBusy(false); }
+  }
+  async function revoke(project: Project) {
+    setBusy(true);
+    setError("");
+    try {
+      await auditApi.revoke(project.id);
+      setRevoking(undefined);
+      onRegistered();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Cannot revoke approval");
+    } finally { setBusy(false); }
+  }
   const matches = projects.filter((project) =>
     `${project.name} ${project.sourceReference}`
       .toLowerCase()
@@ -55,27 +94,46 @@ export function AssetsPage({
         ))}
       </div>
       <Panel
-        title="Authorized assets"
-        description="Only explicitly approved targets can be registered."
+        title="Assets"
+        description={enabled ? "Review each target before granting access. Revoking preserves scan history." : "Server allowlists apply. Set APPSEC_ASSET_APPROVALS=true in .env and restart to enable browser approvals."}
         action={
           <button
             className={primary}
-            onClick={() => setFormOpen((value) => !value)}
+            disabled={busy || enabled === undefined}
+            onClick={() => {
+              clearReview();
+              setRevoking(undefined);
+              setFormOpen(!formOpen);
+            }}
           >
             <Plus size={16} /> {formOpen ? "Close form" : "Add asset"}
           </button>
         }
       >
+        <ErrorNotice message={error} />
+        {revoking && (
+          <div className="mb-4 space-y-3 rounded-lg border border-rose-800 p-4" role="alert">
+            <p className="break-all">Revoke access to <strong>{revoking.name}</strong> · {revoking.sourceReference}{revoking.defaultBranch && " @ " + revoking.defaultBranch}?</p>
+            <p className="text-sm">This cancels queued scans, requests cancellation of running scans and pauses scheduled checks. Past results remain available.</p>
+            <button type="button" className={secondary} disabled={busy} onClick={() => setRevoking(undefined)}>Cancel</button>{" "}
+            <button type="button" className={primary} disabled={busy} onClick={() => void revoke(revoking)}>Confirm revocation</button>
+          </div>
+        )}
         {formOpen && (
           <form
             className="mb-5 space-y-4 rounded-lg border border-slate-700 bg-[#101824] p-4"
             onSubmit={(event) => {
               event.preventDefault();
-              if (!authorized || busy) return;
+              if (busy) return;
+              if (enabled && !preview) {
+                void review();
+                return;
+              }
+              if (!authorized) return;
               setBusy(true);
               setError("");
               void (
-                source === "github"
+                preview ? auditApi.approve(preview) : source === "github"
                   ? auditApi.registerGitHub(name, path, branch)
                   : auditApi.register(name, path)
               )
@@ -83,22 +141,22 @@ export function AssetsPage({
                   setName("");
                   setPath("");
                   setBranch("main");
-                  setAuthorized(false);
+                  clearReview();
                   setFormOpen(false);
                   onRegistered();
                 })
-                .catch((reason) =>
+                .catch((reason) => {
+                  clearReview();
                   setError(
                     reason instanceof Error
                       ? reason.message
                       : "Asset registration failed",
-                  ),
-                )
+                  );
+                })
                 .finally(() => setBusy(false));
             }}
           >
-            <ErrorNotice message={error} />
-            <div className="grid gap-4 sm:grid-cols-2">
+            <fieldset disabled={busy || !!preview} onChange={clearReview} className="grid gap-4 sm:grid-cols-2">
               <label className="block text-sm">
                 Asset name
                 <input
@@ -129,15 +187,15 @@ export function AssetsPage({
               </label>
               <label className="block text-sm sm:col-span-2">
                 {source === "local"
-                  ? "Approved absolute directory"
-                  : "Approved repository"}
+                  ? "Absolute project directory"
+                  : "GitHub repository"}
                 <input
                   required
                   className={field}
                   value={path}
                   onChange={(event) => setPath(event.target.value)}
                   placeholder={
-                    source === "local" ? "/Users/…/project" : "owner/repository"
+                    source === "local" ? "/Users/…/project" : enabled ? "https://github.com/owner/repository" : "owner/repository"
                   }
                 />
               </label>
@@ -152,14 +210,31 @@ export function AssetsPage({
                   />
                 </label>
               )}
-            </div>
-            <p className="text-xs text-slate-400">
+            </fieldset>
+            {preview && (
+              <div className="space-y-2 rounded-lg border border-teal-800 p-3 text-sm">
+                <p>{preview.existingId ? "Restore access" : "Review asset"} · {preview.target.name}</p>
+                <p className="break-all font-mono text-teal-300" dir="ltr">
+                  {preview.target.sourceType === "github"
+                    ? "https://github.com/" + preview.target.repository + " @ " + preview.target.branch
+                    : preview.target.path}
+                </p>
+                <p>{preview.environment ? "Already approved in .env." :
+                  preview.target.sourceType === "github" ? "Only this branch will be approved. Repository access is checked during the scan." :
+                  "Approval covers this directory and its contents."}</p>
+                <button type="button" className={secondary} disabled={busy} onClick={clearReview}>Edit target</button>
+              </div>
+            )}
+            {!enabled && <p className="text-xs text-slate-400">
               Add this source to{" "}
               {source === "local"
                 ? "APPROVED_PROJECT_ROOTS"
                 : "APPROVED_GITHUB_REPOS"}{" "}
               in the server configuration before registering.
-            </p>
+            </p>}
+            {enabled && !preview ? (
+              <button className={primary} disabled={busy}>{busy ? "Checking…" : "Review target"}</button>
+            ) : <>
             <label className="flex items-start gap-2 text-sm">
               <input
                 type="checkbox"
@@ -169,8 +244,9 @@ export function AssetsPage({
               I own this project or have explicit permission to audit it.
             </label>
             <button className={primary} disabled={!authorized || busy}>
-              {busy ? "Registering…" : "Register asset"}
+              {busy ? "Saving…" : preview?.existingId ? "Restore approval" : preview && !preview.environment ? "Approve & register" : "Register asset"}
             </button>
+            </>}
           </form>
         )}
         <label className="relative mb-4 block max-w-sm">
@@ -195,8 +271,8 @@ export function AssetsPage({
             }
             action={
               !projects.length &&
-              !formOpen && (
-                <button className={secondary} onClick={() => setFormOpen(true)}>
+              enabled !== undefined && !formOpen && (
+                <button className={secondary} disabled={enabled === undefined || busy} onClick={() => setFormOpen(true)}>
                   Add your first asset
                 </button>
               )
@@ -210,6 +286,7 @@ export function AssetsPage({
                   <th>Asset</th>
                   <th>Source</th>
                   <th>Default branch</th>
+                  <th>Approval</th>
                   <th>Action</th>
                 </tr>
               </thead>
@@ -220,7 +297,7 @@ export function AssetsPage({
                       <div className="flex items-center gap-3">
                         <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-slate-700 bg-slate-800/60 text-slate-300">
                           {project.sourceType === "github" ? (
-                            <Github size={18} />
+                            <GitFork size={18} />
                           ) : (
                             <FolderOpen size={18} />
                           )}
@@ -240,12 +317,36 @@ export function AssetsPage({
                       {project.defaultBranch ?? "—"}
                     </td>
                     <td>
-                      <button
+                      {project.approval === "environment" ? "Managed by .env" :
+                        project.approval === "browser" ? "Browser" : "Inactive"}
+                    </td>
+                    <td>
+                      {project.approval !== "revoked" && <button
                         className={secondary}
                         onClick={() => onScan(project.id)}
                       >
                         New scan <ArrowRight size={14} />
-                      </button>
+                      </button>}
+                      {enabled && project.approval === "browser" && (
+                        <button className={secondary} disabled={busy} onClick={() => {
+                          clearReview();
+                          setFormOpen(false);
+                          setRevoking(project);
+                          window.scrollTo({ top: 0 });
+                        }}>Revoke</button>
+                      )}
+                      {enabled && project.approval === "revoked" && (
+                        <button className={secondary} disabled={busy} onClick={() => {
+                          clearReview();
+                          setRevoking(undefined);
+                          setSource(project.sourceType);
+                          setName(project.name);
+                          setPath(project.sourceReference);
+                          setBranch(project.defaultBranch ?? "main");
+                          setFormOpen(true);
+                          window.scrollTo({ top: 0 });
+                        }}>Review access</button>
+                      )}
                     </td>
                   </tr>
                 ))}

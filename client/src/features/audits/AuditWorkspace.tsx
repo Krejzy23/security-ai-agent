@@ -12,28 +12,25 @@ import {
   secondary,
 } from "../../components/ui";
 import { Dashboard } from "../dashboard/Dashboard";
-import { AssetsPage } from "../assets/AssetsPage";
-import { TestingLab } from "../lab/TestingLab";
-import { NewScanPage } from "../scans/NewScanPage";
-import { HistoryTable, ScanOverview, ScanPicker } from "../scans/ScanViews";
-import { FindingsPage } from "../findings/FindingsPage";
-import {
-  VulnerabilityManagement,
-  CveMonitoring,
-} from "../vulnerabilities/VulnerabilityViews";
-import {
-  SecurityPoliciesPage,
-  SecurityGatesPage,
-} from "../security-policies/SecurityPolicies";
-import { GitHubActionsPage } from "../github-actions/GitHubActionsPage";
-import { ReportPanel } from "../reports/ReportPanel";
-import { AiPanel } from "../ai/AiPanel";
-import { MemoryPanel } from "../memory/MemoryPanel";
-import {
-  ConfigurationsPage,
-  DiscoveryPage,
-  SettingsPage,
-} from "../settings/SettingsViews";
+import { lazy } from "react";
+import { HistoryTable, ScanPicker } from "../scans/ScanViews";
+
+const ScanOverview = lazy(() => import("../scans/ScanOverview").then(module => ({ default: module.ScanOverview })));
+const AssetsPage = lazy(() => import("../assets/AssetsPage").then(module => ({ default: module.AssetsPage })));
+const TestingLab = lazy(() => import("../lab/TestingLab").then(module => ({ default: module.TestingLab })));
+const NewScanPage = lazy(() => import("../scans/NewScanPage").then(module => ({ default: module.NewScanPage })));
+const FindingsPage = lazy(() => import("../findings/FindingsPage").then(module => ({ default: module.FindingsPage })));
+const VulnerabilityManagement = lazy(() => import("../vulnerabilities/VulnerabilityViews").then(module => ({ default: module.VulnerabilityManagement })));
+const CveMonitoring = lazy(() => import("../vulnerabilities/VulnerabilityViews").then(module => ({ default: module.CveMonitoring })));
+const SecurityPoliciesPage = lazy(() => import("../security-policies/SecurityPolicies").then(module => ({ default: module.SecurityPoliciesPage })));
+const SecurityGatesPage = lazy(() => import("../security-policies/SecurityPolicies").then(module => ({ default: module.SecurityGatesPage })));
+const GitHubActionsPage = lazy(() => import("../github-actions/GitHubActionsPage").then(module => ({ default: module.GitHubActionsPage })));
+const ReportPanel = lazy(() => import("../reports/ReportPanel").then(module => ({ default: module.ReportPanel })));
+const AiPanel = lazy(() => import("../ai/AiPanel").then(module => ({ default: module.AiPanel })));
+const MemoryPanel = lazy(() => import("../memory/MemoryPanel").then(module => ({ default: module.MemoryPanel })));
+const ConfigurationsPage = lazy(() => import("../settings/SettingsViews").then(module => ({ default: module.ConfigurationsPage })));
+const DiscoveryPage = lazy(() => import("../settings/SettingsViews").then(module => ({ default: module.DiscoveryPage })));
+const SettingsPage = lazy(() => import("../settings/SettingsViews").then(module => ({ default: module.SettingsPage })));
 
 export function AuditWorkspace({
   route,
@@ -71,6 +68,11 @@ export function AuditWorkspace({
   };
   const openFinding = (scanId: string, findingId: string) =>
     navigate("vulnerabilities", { scanId, findingId });
+  const approvedProjects = projects.filter(project => project.approval !== "revoked");
+  if ((page === "newScan" || page === "lab") && projects.some(project =>
+    project.id === route.projectId && project.approval === "revoked")) {
+    return <ErrorNotice message="This asset is inactive. Review its access in Assets." />;
+  }
   switch (page) {
     case "dashboard":
       return (
@@ -90,27 +92,39 @@ export function AuditWorkspace({
       );
     case "discovery":
       return <DiscoveryPage workspace={workspace} onRefresh={refresh} />;
-    case "newScan":
+    case "newScan": {
+      const original = route.baselineScanId;
+      if (original && route.scanId !== original) return <ErrorNotice message="Reopen the original scan to prepare a retest." />;
+      if (original && workspace.loading) return <Loading label="Loading authorized assets…" />;
+      if (original && (!detail || detail.id !== original))
+        return workspace.detailError ? <ErrorNotice message={workspace.detailError} /> : <Loading label="Loading original scan…" />;
+      if (original && detail && (detail.mode !== "static" || !["completed", "failed", "cancelled"].includes(detail.status) ||
+        !approvedProjects.some(project => project.id === detail.projectId))) {
+        return <ErrorNotice message="Retests require a finished static scan and an authorized asset. Check Assets." />;
+      }
+      const baseline = original && detail ? detail : undefined;
       return (
         <>
           <ErrorNotice message={workspace.scannerError} />
           <NewScanPage
-            key={`${route.projectId}:${route.scanner}:${route.branch}`}
+            baseline={baseline}
+            key={`${original}:${route.projectId}:${route.scanner}:${route.branch}`}
             initialScanner={scannerIdSchema.safeParse(route.scanner).data}
-            initialBranch={route.branch}
-            projects={projects}
+            initialBranch={baseline ? baseline.sourceBranch ?? undefined : route.branch}
+            projects={approvedProjects}
             scanners={scanners.filter((scanner) => !isLabScanner(scanner.id))}
             scannerLoading={workspace.scannerLoading}
-            initialProject={route.projectId}
-            onStart={(id) => navigate("scans", { scanId: id })}
+            initialProject={baseline?.projectId ?? route.projectId}
+            onStart={(id) => navigate("scans", { scanId: id, baselineScanId: original })}
             onAddAsset={() => navigate("assets")}
           />
         </>
       );
+    }
     case "lab":
       return (
         <TestingLab
-          projects={projects}
+          projects={approvedProjects}
           scanners={scanners}
           onStart={(id) => navigate("scans", { scanId: id })}
         />
@@ -273,6 +287,7 @@ export function AuditWorkspace({
           revision={revision}
           onRefresh={refresh}
           onDelete={removeScan}
+          onRetest={() => navigate("newScan", { scanId: selected, baselineScanId: selected })}
           onVulnerabilities={() => navigate("vulnerabilities", scanParams)}
           baselineScanId={route.baselineScanId}
           onCompareScans={(scanId, baselineScanId) =>
@@ -313,6 +328,7 @@ export function AuditWorkspace({
         />
       ) : page === "vulnerabilities" ? (
         <FindingsPage
+          onRetest={detail.mode === "static" ? () => navigate("newScan", { scanId: selected, baselineScanId: selected }) : undefined}
           key={selected + (findingId ?? "")}
           findings={findings}
           runs={detail.runs}

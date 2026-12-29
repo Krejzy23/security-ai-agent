@@ -44,6 +44,10 @@ describe('isolated testing lab', () => {
     for (const url of ['http://localhost:9191/', 'http://127.0.0.1:4317/', 'http://127.0.0.1:9191/../admin', 'http://127.0.0.1:9191/?secret=x']) {
       expect(() => parseConfig({ APPROVED_PROJECT_ROOTS: '["/tmp/test"]', APPSEC_LAB_TARGETS: JSON.stringify([{ projectRoot: '/tmp/test', zapUrl: url }]) })).toThrow();
     }
+    const browser = parseConfig({ APPSEC_ASSET_APPROVALS: 'true',
+      APPSEC_LAB_TARGETS: JSON.stringify([{ projectRoot: '/tmp/test', expo: true }]) });
+    expect(() => labTarget(browser, '/tmp/test', 'expo-doctor')).toThrow('exact project');
+    expect(labTarget({ ...browser, approvedRoots: ['/tmp/test'] }, '/tmp/test', 'expo-doctor').expo).toBe(true);
     expect(() => labTarget(config('/tmp/test'), '/tmp/other', 'zap-passive')).toThrow('exact project');
   });
 

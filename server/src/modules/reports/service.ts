@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { isNull, and, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { AppDatabase } from '../../db/client.js';
 import type { Config } from '../../config/index.js';
 import { aiActions, findings, projects, scans, scannerRuns } from '../../db/schema/index.js';
@@ -73,24 +73,86 @@ export class ReportService {
       .from(scans).where(and(eq(scans.projectId, scan.projectId), eq(scans.mode, 'static'), inArray(scans.status, ['completed', 'failed', 'cancelled'])))
       .orderBy(desc(scans.createdAt), sql`scans.rowid desc`).all().map(row => ({ ...row, branch: this.nullable(row.branch), revision: this.nullable(row.revision) }));
   }
+  // The latest compatible observation must be a clean gap after a real occurrence.
+  // Ignore incomplete or unrelated runs and never use scans newer than this report.
+  private returningIds(scan: typeof scans.$inferSelect, candidates: ReportFinding[], runs: ReturnType<ReportService['runRows']>) {
+    if (!candidates.length) return [];
+    const key = (row: Pick<ReportFinding, 'scannerId' | 'fingerprint'>) => JSON.stringify([row.scannerId, row.fingerprint]);
+    const wanted = new Set(candidates.map(key));
+    const prior = this.database.db.select({ id: scannerRuns.id, scannerId: scannerRuns.scannerId,
+      version: scannerRuns.version, summary: scannerRuns.summary, status: scannerRuns.status })
+      .from(scannerRuns).innerJoin(scans, eq(scans.id, scannerRuns.scanId))
+      .where(and(eq(scans.projectId, scan.projectId), eq(scans.mode, 'static'),
+        sql`${scans.sourceBranch} is ${scan.sourceBranch}`, earlierThan(scan),
+        inArray(scans.status, ['completed', 'failed', 'cancelled']), eq(scannerRuns.status, 'completed'), sql`${scans.sourceError} is null`))
+      .orderBy(desc(scans.createdAt), sql`scans.rowid desc`).all();
+    const latest = new Map<string, string>();
+    const compatible = new Map<string, string>();
+    const tools = new Map(runs.map(run => [run.scannerId, run]));
+    for (const run of prior) {
+      const current = tools.get(run.scannerId);
+      if (!current || !comparableRuns(run, current)) continue;
+      compatible.set(run.id, run.scannerId);
+      if (!latest.has(run.scannerId)) latest.set(run.scannerId, run.id);
+    }
+    if (!latest.size) return [];
+    const seen = new Set<string>();
+    const present = new Set<string>();
+    const candidatesInScan = this.database.db.select({ fingerprint: findings.fingerprint }).from(findings)
+      .innerJoin(scannerRuns, eq(scannerRuns.id, findings.scannerRunId)).where(eq(scannerRuns.scanId, scan.id));
+    const history = this.database.db.selectDistinct({ runId: findings.scannerRunId, fingerprint: findings.fingerprint })
+      .from(findings).innerJoin(scannerRuns, eq(scannerRuns.id, findings.scannerRunId)).innerJoin(scans, eq(scans.id, scannerRuns.scanId))
+      .where(and(eq(scans.projectId, scan.projectId), eq(scans.mode, 'static'), earlierThan(scan),
+        sql`${scans.sourceBranch} is ${scan.sourceBranch}`, inArray(findings.fingerprint, candidatesInScan))).all();
+    for (const row of history) {
+      const scannerId = compatible.get(row.runId);
+      if (!scannerId) continue;
+      const id = key({ scannerId, fingerprint: row.fingerprint });
+      if (!wanted.has(id)) continue;
+      seen.add(id);
+      if (latest.get(scannerId) === row.runId) present.add(id);
+    }
+    return candidates.filter(row => seen.has(key(row)) && !present.has(key(row))).map(row => row.id);
+  }
+
   private compare(scan: typeof scans.$inferSelect, current: ReportFinding[], runs: ReturnType<ReportService['runRows']>, baselineScanId?: string) {
-    const previous = baselineScanId ? this.database.db.select().from(scans).where(and(eq(scans.id, baselineScanId), eq(scans.projectId, scan.projectId),
+    if (scan.mode !== 'static' && !baselineScanId) return null;
+    const targetId = baselineScanId ?? scan.retestOf;
+    const previous = targetId ? this.database.db.select().from(scans).where(and(eq(scans.id, targetId), eq(scans.projectId, scan.projectId),
       eq(scans.mode, 'static'), inArray(scans.status, ['completed', 'failed', 'cancelled']), earlierThan(scan))).get() : previousTerminalScan(this.database, scan);
     if (baselineScanId && (!previous || scan.mode !== 'static')) throw new InputError('COMPARISON_SCOPE', 'Choose an earlier finished static scan from the same project. Refresh and retry.', 409);
     if (!previous || scan.mode !== 'static') return null;
     const oldRuns = this.runRows(previous.id);
-    const scannerIds = [...new Set([...runs, ...oldRuns].map(run => run.scannerId))].sort();
-    const comparableScanners = scannerIds.filter(id => {
-      const before = oldRuns.filter(run => run.scannerId === id);
-      const after = runs.filter(run => run.scannerId === id);
-      return before.length === 1 && after.length === 1 && comparableRuns(before[0]!, after[0]!);
+    const scannerIds = [...new Set([
+      ...previous.selectedScanners, ...scan.selectedScanners,
+      ...runs.map(run => run.scannerId), ...oldRuns.map(run => run.scannerId),
+    ])].sort();
+    const coverage = scannerIds.map(scannerId => {
+      const before = oldRuns.filter(run => run.scannerId === scannerId);
+      const after = runs.filter(run => run.scannerId === scannerId);
+      const left = before[0], right = after[0];
+      let reason: string | null = null;
+      if (previous.sourceError || scan.sourceError) reason = 'Source preparation or cleanup failed';
+      else if (!previous.selectedScanners.includes(scannerId) || !scan.selectedScanners.includes(scannerId))
+        reason = !previous.selectedScanners.includes(scannerId) ? 'Not selected in baseline' : 'Not selected in retest';
+      else if (!left || !right) reason = !left ? 'Missing baseline run' : 'Missing retest run';
+      else if (before.length !== 1 || after.length !== 1) reason = 'Duplicate scanner runs';
+      else if (!hasCompleteChecks(left)) reason = 'Baseline: ' + (left.status === 'completed' ? 'incomplete checks' : left.status);
+      else if (!hasCompleteChecks(right)) reason = 'Retest: ' + (right.status === 'completed' ? 'incomplete checks' : right.status);
+      else if (!left.version || !right.version) reason = 'Unknown scanner version';
+      else if (left.version !== right.version) reason = 'Scanner version changed';
+      else if (!comparableRuns(left, right)) reason = 'Adapter revision changed';
+      return { scannerId, before: this.nullable(left?.version ?? null), after: this.nullable(right?.version ?? null), reason };
     });
-    const excludedScanners = scannerIds.filter(id => !comparableScanners.includes(id));
+    const comparableScanners = coverage.filter(row => !row.reason).map(row => row.scannerId);
+    const excludedScanners = coverage.filter(row => row.reason).map(row => row.scannerId);
     const key = (finding: ReportFinding) => JSON.stringify([finding.scannerId, finding.fingerprint]);
-    const pick = (finding: ReportFinding) => ({ findingId: finding.id, scannerId: finding.scannerId, fingerprint: finding.fingerprint, title: finding.title,
+    const evidence = (finding: ReportFinding) => ({ findingId: finding.id, scannerId: finding.scannerId, title: finding.title,
       severity: finding.severity, ruleId: finding.ruleId, packageName: finding.packageName, packageVersion: finding.packageVersion,
       relativePath: finding.relativePath, line: finding.line, identifiers: finding.identifiers });
-    const old = new Map(this.findingRows(previous.id).filter(row => comparableScanners.includes(row.scannerId)).map(row => [key(row), row]));
+    const pick = (finding: ReportFinding) => ({ ...evidence(finding), fingerprint: finding.fingerprint });
+    const baselineRows = this.findingRows(previous.id);
+    const old = new Map(baselineRows.filter(row => comparableScanners.includes(row.scannerId)).map(row => [key(row), row]));
     const next = new Map(current.filter(row => comparableScanners.includes(row.scannerId)).map(row => [key(row), row]));
     const unchanged = (before: ReportFinding, after: ReportFinding, matchType: 'fingerprint' | 'dependency') => ({
       ...pick(after), previousFindingId: before.id, previousPackageVersion: before.packageVersion, matchType,
@@ -118,6 +180,10 @@ export class ReportService {
     const newFindings = [...next.values()].map(pick);
     const notObservedFindings = [...old.values()].map(pick);
     return {
+      previousRevision: this.nullable(previous.sourceRevision), currentRevision: this.nullable(scan.sourceRevision),
+      coverage, inconclusiveFindings: baselineRows.filter(row => excludedScanners.includes(row.scannerId)).map(evidence),
+      returningIds: previous.sourceBranch === scan.sourceBranch ? this.returningIds(scan,
+        current.filter(row => comparableScanners.includes(row.scannerId)), runs) : [],
       previousScanId: previous.id, previousCreatedAt: previous.createdAt, previousBranch: this.nullable(previous.sourceBranch), currentBranch: this.nullable(scan.sourceBranch), sameBranch: previous.sourceBranch === scan.sourceBranch, comparableScanners, excludedScanners,
       newCount: newFindings.length, unchangedCount: unchangedFindings.length, notObservedCount: notObservedFindings.length,
       newFindings, unchangedFindings, notObservedFindings,
@@ -142,12 +208,12 @@ export class ReportService {
       runs.every(run => hasCompleteChecks(run) && scan.selectedScanners.includes(run.scannerId));
     const assessments = this.database.db.select({ id: aiActions.id, findingId: aiActions.findingId, provider: aiActions.provider,
       model: aiActions.model, status: aiActions.status, inputTokens: aiActions.inputTokens, outputTokens: aiActions.outputTokens,
-      estimatedCostMicros: aiActions.estimatedCostMicros, result: aiActions.result }).from(aiActions).where(eq(aiActions.scanId, scanId)).orderBy(aiActions.createdAt, aiActions.id).all()
+      estimatedCostMicros: aiActions.estimatedCostMicros, result: aiActions.result }).from(aiActions).where(and(eq(aiActions.scanId, scanId),isNull(aiActions.experiment))).orderBy(aiActions.createdAt, aiActions.id).all()
       .map(row => ({ id: row.id, findingId: row.findingId, provider: row.provider, model: this.text(row.model), status: row.status,
         inputTokens: row.inputTokens, outputTokens: row.outputTokens, estimatedCostMicros: row.estimatedCostMicros,
         suggestedPriority: row.result?.priority ?? null }));
     return {
-      schemaVersion: 1, scanId: scan.id, projectName: this.text(project.name), sourceType: project.sourceType, mode: scan.mode,
+      schemaVersion: 1, retestOf: scan.retestOf, scanId: scan.id, projectName: this.text(project.name), sourceType: project.sourceType, mode: scan.mode,
       branch: this.nullable(scan.sourceBranch), revision: this.nullable(scan.sourceRevision), status: scan.status, complete,
       createdAt: scan.createdAt, startedAt: scan.startedAt, finishedAt: scan.finishedAt, sourceError: this.nullable(scan.sourceError), labTargetUrl: this.nullable(scan.labTargetUrl), labTargetUrls: scan.labTargetUrls?.map(url => this.text(url)) ?? null,
       counts, scannerRuns: runs.map(run => ({ id: run.id, scannerId: this.text(run.scannerId), version: this.nullable(run.version),
@@ -212,15 +278,22 @@ export function renderMarkdown(report: ScanReport) {
   ];
   if (report.comparison) {
     const comparison = report.comparison;
-    const describeChange = (label: string, row: typeof comparison.newFindings[number]) => {
+    const returned = new Set(comparison.returningIds);
+    const freshCount = comparison.newFindings.filter(row => !returned.has(row.findingId)).length;
+    const persistentCount = comparison.unchangedFindings.filter(row => !returned.has(row.findingId)).length;
+    const describeChange = (label: string, row: typeof comparison.inconclusiveFindings[number] & { fingerprint?: string }) => {
       const location = row.packageName ? `${row.packageName}${row.packageVersion ? `@${row.packageVersion}` : ''}` : row.relativePath;
-      return `- ${label}: ${m(row.scannerId)} · ${m(row.severity)} · ${m(row.title)} · Rule ${m(row.ruleId)} · ${m(location)} · ${m(row.fingerprint)}`;
+      return `- ${label}: ${m(row.scannerId)} · ${m(row.severity)} · ${m(row.title)} · Rule ${m(row.ruleId)} · ${m(location)} · ${m(row.fingerprint ?? row.findingId)}`;
     };
-    lines.push(`Previous scan: ${m(comparison.previousScanId)}`, `Previous branch: ${m(comparison.previousBranch)} · Current branch: ${m(comparison.currentBranch)}`, ...(comparison.sameBranch ? [] : ['Cross-branch comparison: observations cannot be used to resolve findings.']), `Comparable scanners: ${m(comparison.comparableScanners.join(', ') || 'None')}`,
+    lines.push(`Revisions: ${m(comparison.previousRevision ?? 'unknown')} → ${m(comparison.currentRevision ?? 'unknown')}`,
+      `Reappeared: ${comparison.returningIds.length} · Inconclusive baseline findings: ${comparison.inconclusiveFindings.length}`,
+      ...comparison.coverage.map(row => `- ${m(row.scannerId)}: ${m(row.before)} → ${m(row.after)} · ${m(row.reason ?? 'Comparable')}`),
+      ...comparison.inconclusiveFindings.map(row => describeChange('Inconclusive', row)),
+      `Previous scan: ${m(comparison.previousScanId)}`, `Previous branch: ${m(comparison.previousBranch)} · Current branch: ${m(comparison.currentBranch)}`, ...(comparison.sameBranch ? [] : ['Cross-branch comparison: observations cannot be used to resolve findings.']), `Comparable scanners: ${m(comparison.comparableScanners.join(', ') || 'None')}`,
       `Excluded scanners: ${m(comparison.excludedScanners.join(', ') || 'None')}`, '',
-      `New: ${comparison.newCount} · Unchanged: ${comparison.unchangedCount} · Not observed again: ${comparison.notObservedCount}`, '',
-      ...comparison.newFindings.map(row => describeChange('New', row)),
-      ...comparison.unchangedFindings.map(row => `${describeChange('Still present', row)}${row.matchType === 'dependency' ? ` · Version changed from ${m(row.previousPackageVersion)} to ${m(row.packageVersion)}` : ''}`),
+      `New: ${freshCount} · Unchanged: ${persistentCount} · Not observed again: ${comparison.notObservedCount}`, '',
+      ...comparison.newFindings.map(row => describeChange(returned.has(row.findingId) ? 'Reappeared' : 'New', row)),
+      ...comparison.unchangedFindings.map(row => `${describeChange(returned.has(row.findingId) ? 'Reappeared' : 'Still present', row)}${row.matchType === 'dependency' ? ` · Version changed from ${m(row.previousPackageVersion)} to ${m(row.packageVersion)}` : ''}`),
       ...comparison.notObservedFindings.map(row => describeChange('Not observed again', row)));
   } else lines.push('No previous terminal scan on the same project and branch.');
   lines.push('', '## Findings', '');

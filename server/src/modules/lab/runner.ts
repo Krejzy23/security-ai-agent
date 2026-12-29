@@ -22,7 +22,7 @@ type Service = Config['lab']['zap'];
 
 export function labTarget(config: Config, root: string, id: LabScannerId) {
   const target = config.lab.targets.find(item => item.projectRoot === root);
-  if (!target || !(id === 'zap-passive' ? target.zapUrl : id === 'zap-crawl' ? target.zapCrawlUrls : id === 'zap-active' ? target.zapActiveUrl && target.zapActiveIsolated : id === 'mobsf-static' ? target.artifact : id === 'mobsf-dynamic' ? target.dynamicAndroid && target.artifact?.endsWith('.apk') && config.lab.mobsf.dynamicIsolated && config.lab.mobsf.dynamicDevice : target.expo)) {
+  if (!config.approvedRoots.includes(root) || !target || !(id === 'zap-passive' ? target.zapUrl : id === 'zap-crawl' ? target.zapCrawlUrls : id === 'zap-active' ? target.zapActiveUrl && target.zapActiveIsolated : id === 'mobsf-static' ? target.artifact : id === 'mobsf-dynamic' ? target.dynamicAndroid && target.artifact?.endsWith('.apk') && config.lab.mobsf.dynamicIsolated && config.lab.mobsf.dynamicDevice : target.expo)) {
     throw new InputError('LAB_NOT_APPROVED', 'Configure this exact project and lab target in APPSEC_LAB_TARGETS', 403);
   }
   return target;
@@ -243,8 +243,9 @@ async function dockerDoctor(config: Config, signal: AbortSignal, directory?: str
       if (!signal.aborted && failure.code === 1 && typeof failure.stdout === 'string') {
         return { code: 1, stdout: failure.stdout + '\n' + (typeof failure.stderr === 'string' ? failure.stderr : '') };
       }
-      throw new Error('Expo Doctor container execution failed');
     }
+    // Keep raw container output out of the error chain.
+    throw new Error('Expo Doctor container execution failed');
   } finally { await cleanup(); }
 }
 async function expoVersion(config: Config, signal: AbortSignal) {

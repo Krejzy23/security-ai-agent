@@ -34,7 +34,7 @@ import {
 import { ProjectSecurityTrend } from "./ProjectSecurityTrend";
 import { HistoryTable } from "../scans/ScanViews";
 import { isOverdue } from "../vulnerabilities/AdvancedWorkflow";
-import { useInventory } from "../vulnerabilities/VulnerabilityViews";
+import { useInventory } from "../vulnerabilities/useInventory";
 import type { Page, RouteParams } from "../../app/navigation";
 
 export function Dashboard({

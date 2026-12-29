@@ -1,3 +1,4 @@
+import { projectConfig } from '../projects/approvals.js';
 import { randomUUID } from 'node:crypto';
 import { and, count, desc, eq } from 'drizzle-orm';
 import { ciResultSchema, type CiResult } from '@appsec/shared';
@@ -16,7 +17,7 @@ export class CiHistory {
     const project = this.database.db.select().from(projects).where(eq(projects.id, projectId)).get();
     if (!project || project.sourceType !== 'github')
       throw new InputError('CI_SCOPE', 'Select a registered GitHub repository', 403);
-    return approvedRepository(project.sourceReference, project.defaultBranch ?? '', this.config).repository;
+    return approvedRepository(project.sourceReference, project.defaultBranch ?? '', projectConfig(this.database, this.config, project)).repository;
   }
   list(projectId: string, offset: number) {
     this.authorized(projectId);

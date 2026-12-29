@@ -23,6 +23,8 @@ export function evaluatePriorities(pairs: LabeledPrediction[]) {
   }
   const ratio = (numerator: number, denominator: number) => denominator ? numerator / denominator : null;
   return {
+    underestimated: labeled.filter(({expected,predicted}) =>
+      (expected === 'urgent' && predicted === 'high') || (high(expected) && !high(predicted) && predicted !== 'unknown')).length,
     labeled: labeled.length, correct, abstained,
     accuracy: ratio(correct, labeled.length),
     coverage: ratio(labeled.length - abstained, labeled.length),

@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "workspaces": ["client", "server", "packages/shared"],
-  "engines": { "node": ">=22.12.0 <23", "npm": ">=10" },
+  "engines": { "node": ">=24.24.0 <25", "npm": ">=10" },
   "scripts": {
     "dev": "npm run build -w @appsec/shared && concurrently -k -n shared,server,client \"npm run watch -w @appsec/shared\" \"npm run dev -w @appsec/server\" \"npm run dev -w @appsec/client\"",
     "build": "npm run build -w @appsec/shared && npm run build -w @appsec/server && npm run build -w @appsec/client",
@@ -17,9 +17,9 @@
     "ai:evaluate": "npm run build -w @appsec/shared && npm run ai:evaluate -w @appsec/server --"
   },
   "devDependencies": {
-    "@eslint/js": "^9.39.0",
+    "@eslint/js": "^10.0.0",
     "concurrently": "^9.2.0",
-    "eslint": "^9.39.0",
+    "eslint": "^10.0.0",
     "globals": "^16.5.0",
     "typescript": "~5.9.3",
     "typescript-eslint": "^8.46.0",

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Download, FileText } from "lucide-react";
 import {
   DonutChart,
@@ -24,6 +24,7 @@ import {
 type OpenFinding = (scanId: string, findingId: string) => void;
 
 export function ReportPanel({
+  originalId,
   scanId,
   revision,
   baselineScanId,
@@ -32,6 +33,7 @@ export function ReportPanel({
   onPolicies,
   findings = [],
 }: {
+  originalId?: string;
   scanId: string;
   revision: number;
   baselineScanId?: string;
@@ -73,6 +75,15 @@ export function ReportPanel({
       .finally(() => setBusy(false));
   }
   const comparison = summary?.comparison;
+  const original = summary?.retestOf ?? originalId;
+  const comparisonAnchor = useRef<HTMLDivElement>(null);
+  const navigated = useRef(false);
+  useEffect(() => {
+    if (!navigated.current && original && comparison?.previousScanId === original && (!baselineScanId || baselineScanId === original)) {
+      comparisonAnchor.current?.scrollIntoView({ block: "start" });
+      navigated.current = true;
+    }
+  }, [original, comparison, baselineScanId]);
   return (
     <div className="space-y-5">
       <Panel
@@ -276,10 +287,17 @@ export function ReportPanel({
           </div>
         </Panel>
       )}
+      <div ref={comparisonAnchor} className="scroll-mt-24">
       <Panel
         title="Scan comparison"
-        description="Choose two finished static scans from the same project."
+        description={original ? "Review the original evidence and manually confirm candidate fixes." : "Choose two finished static scans from the same project."}
       >
+        {original && summary && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-700/50 p-3 text-sm">
+            <span>Retest of {original.slice(0, 8)} · {comparison?.previousScanId === original ? "Original baseline selected" : "Original baseline not selected or removed"}</span>
+            {comparison && comparison.previousScanId !== original && <button className={secondary} onClick={() => onCompareScans(scanId, original)}>Compare with original</button>}
+          </div>
+        )}
         <ComparisonScanPicker
           scanId={scanId}
           baselineScanId={baselineScanId}
@@ -290,6 +308,7 @@ export function ReportPanel({
           {comparison && summary ? (
             <ScanComparison
               key={`${scanId}:${comparison.previousScanId}`}
+              preselect={summary.retestOf === comparison.previousScanId}
               comparison={comparison}
               scanId={scanId}
               createdAt={summary.createdAt}
@@ -307,6 +326,7 @@ export function ReportPanel({
           )}
         </div>
       </Panel>
+      </div>
       {summary && (
         <ScanGatePanel
           scanId={scanId}
@@ -482,7 +502,7 @@ function ComparisonScanPicker({
               onCompareScans(scanId, event.target.value || undefined)
             }
           >
-            <option value="">Automatic – previous scan on same branch</option>
+            <option value="">Automatic – retest baseline or prior scan on same branch</option>
             {baselineScanId &&
               !baselineOptions.some((item) => item.id === baselineScanId) && (
                 <option value={baselineScanId}>

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { and, desc, eq, gte, isNotNull, sql } from 'drizzle-orm';
 import type { AiProviderId, AiTool } from '@appsec/shared';
 import { aiAssessmentSchema } from '@appsec/shared';
@@ -9,7 +9,7 @@ import { InputError } from '../projects/source.js';
 import { executeApprovedTool, findingContext, safeAssessment } from './context.js';
 import { createProvider, costMicros, estimatedInputTokens, getProviderSettings, ProviderError, ollamaAvailability } from './providers.js';
 import type { AiProvider, ProviderSettings } from './providers.js';
-import { retrieveMemory } from '../memory/service.js';
+import { replaySource, retrieveMemory } from '../memory/service.js';
 
 type Action = typeof aiActions.$inferSelect;
 const MAX_ACTIONS_PER_SCAN = 30;
@@ -84,7 +84,7 @@ export class AiService {
     const count = this.database.db.select({ count: sql<number>`count(*)` }).from(aiActions).where(eq(aiActions.scanId, scanId)).get()?.count ?? 0;
     if (count >= MAX_ACTIONS_PER_SCAN) throw new InputError('AI_LIMIT', 'AI action limit for this scan reached', 409);
   }
-  private draftAction(scanId: string, findingId: string, settings: ProviderSettings, context: string, parentId: string | null = null, tool: AiTool | null = null, memoryEntryIds: string[] = []) {
+  private draftAction(scanId: string, findingId: string, settings: ProviderSettings, context: string, parentId: string | null = null, tool: AiTool | null = null, memoryEntryIds: string[] = [], experiment: Action["experiment"]=null) {
     this.ensureCapacity(scanId);
     const estimate = estimatedInputTokens(context);
     const maxOutputTokens = this.config.ai.maxOutputTokens;
@@ -93,7 +93,7 @@ export class AiService {
     }
     const id = randomUUID();
     this.database.db.insert(aiActions).values({
-      id, scanId, findingId, parentId, tool, provider: settings.id, model: settings.model, status: 'pending', context, memoryEntryIds,
+      id, scanId, findingId, parentId, tool, provider: settings.id, model: settings.model, status: 'pending', context, memoryEntryIds, experiment,
       estimatedInputTokens: estimate, maxOutputTokens, reservedCostMicros: costMicros(estimate, maxOutputTokens, settings),
       inputRate: String(settings.inputRate), outputRate: String(settings.outputRate), createdAt: new Date().toISOString(),
     }).run();
@@ -105,9 +105,31 @@ export class AiService {
     const memory = useMemory ? retrieveMemory(this.database, scanId, findingId) : { ids: [], context: [] };
     return this.draftAction(scanId, findingId, settings, JSON.stringify({ finding: context, ...(useMemory ? { reviewedMemory: memory.context } : {}) }), null, null, memory.ids);
   }
+  private pairInputs(labelId:string){
+    const {scanId,findingId,memory,cutoff}=replaySource(this.database,labelId);
+    const finding=findingContext(this.database,scanId,findingId,this.credentials());
+    const baseline=JSON.stringify({finding});
+    const reviewed=JSON.stringify({finding,reviewedMemory:memory.context});
+    const signature=createHash('sha256').update(JSON.stringify([baseline,reviewed,memory.ids,this.config.ai.maxOutputTokens])).digest('hex');
+    return {scanId,findingId,baseline,reviewed,ids:memory.ids,cutoff,signature};
+  }
+  preparePair(labelId:string):[Action,Action]{
+    const settings=this.requireProvider('ollama');
+    return this.database.db.transaction(()=>{
+      const {scanId,findingId,baseline,reviewed,ids,cutoff,signature}=this.pairInputs(labelId);
+      const existing=this.database.db.select({experiment:aiActions.experiment}).from(aiActions)
+        .where(and(eq(aiActions.findingId,findingId),sql`ai_actions.status in ('pending','running')`)).all();
+      if(existing.some(row=>row.experiment?.labelId===labelId)) throw new InputError('PAIR_PENDING','Finish or reject existing drafts first',409);
+      const meta={pairId:randomUUID(),labelId,cutoff,signature};
+      return [
+        this.draftAction(scanId,findingId,settings,baseline,null,null,[],{...meta,side:'baseline'}),
+        this.draftAction(scanId,findingId,settings,reviewed,null,null,ids,{...meta,side:'memory'}),
+      ] satisfies [Action,Action];
+    });
+  }
   approveTool(parentId: string, tool: AiTool) {
     const parent = this.get(parentId);
-    if (parent.status !== 'completed' || parent.parentId || parent.result?.requestedTool !== tool) throw new InputError('AI_TOOL_DENIED', 'Tool was not proposed by this completed AI assessment', 409);
+    if (parent.experiment || parent.status !== 'completed' || parent.parentId || parent.result?.requestedTool !== tool) throw new InputError('AI_TOOL_DENIED', 'Tool was not proposed by this completed AI assessment', 409);
     if (this.database.db.select({ id: aiActions.id }).from(aiActions).where(eq(aiActions.parentId, parent.id)).get()) throw new InputError('AI_TOOL_DENIED', 'Tool was already approved for this assessment', 409);
     const settings = this.requireProvider(parent.provider);
     const finding = findingContext(this.database, parent.scanId, parent.findingId, this.credentials());
@@ -130,7 +152,12 @@ export class AiService {
     if (action.provider === 'openai' && (!cloudConsent || !paidConsent)) throw new InputError('AI_CONSENT', 'Cloud transfer and paid usage require explicit approval', 403);
     if (settings.model !== action.model || String(settings.inputRate) !== action.inputRate || String(settings.outputRate) !== action.outputRate ||
       action.maxOutputTokens !== this.config.ai.maxOutputTokens || action.estimatedInputTokens !== estimatedInputTokens(action.context)) throw new InputError('AI_CONFIG_CHANGED', 'AI configuration or instructions changed; create a new draft', 409);
-    if (action.memoryEntryIds.length > 0) {
+    if(action.experiment){
+      const inputs=this.pairInputs(action.experiment.labelId);
+      if(action.provider!=='ollama'||action.experiment.signature!==inputs.signature ||
+        action.context!==(action.experiment.side==='baseline'?inputs.baseline:inputs.reviewed))
+        throw new InputError('STALE_PAIR','Historical memory or scan data changed. Reject remaining drafts.',409);
+    } else if (action.memoryEntryIds.length > 0) {
       const current = retrieveMemory(this.database, action.scanId, action.findingId);
       if (JSON.stringify(current.ids) !== JSON.stringify(action.memoryEntryIds)) throw new InputError('AI_MEMORY_CHANGED', 'Reviewed memory changed after draft creation; prepare a new draft', 409);
     }
@@ -161,7 +188,7 @@ export class AiService {
       }).where(eq(aiActions.id, action.id)).run();
       if (!usage.text || usage.text.length > 12000) throw new ProviderError('AI provider response invalid');
       const result = safeAssessment(aiAssessmentSchema.parse(JSON.parse(usage.text)), this.credentials());
-      if (action.parentId) result.requestedTool = null;
+      if (action.parentId || action.experiment) result.requestedTool = null;
       this.database.db.update(aiActions).set({ status: 'completed', result, finishedAt: new Date().toISOString() }).where(eq(aiActions.id, action.id)).run();
     } catch (error) {
       const safeError = error instanceof ProviderError ? error.message : 'AI assessment failed or returned invalid output';

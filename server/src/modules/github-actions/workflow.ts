@@ -1,3 +1,4 @@
+import { projectConfig } from '../projects/approvals.js';
 import { eq } from 'drizzle-orm';
 import { ciPlanSchema, ciWorkflowInputSchema, type CiPlan, type CiWorkflowInput } from '@appsec/shared';
 import type { Config } from '../../config/index.js';
@@ -12,7 +13,7 @@ export function exportWorkflow(database: AppDatabase, config: Config, projectId:
   const project = database.db.select().from(projects).where(eq(projects.id, projectId)).get();
   if (!project || project.sourceType !== 'github')
     throw new InputError('CI_SCOPE', 'Select a registered GitHub repository', 403);
-  const { repository } = approvedRepository(project.sourceReference, project.defaultBranch ?? '', config);
+  const { repository } = approvedRepository(project.sourceReference, project.defaultBranch ?? '', projectConfig(database, config, project));
   const policy = new SecurityPolicyService(database).policies(projectId).current;
   if (!policy?.enabled || policy.id !== request.policyId)
     throw new InputError('CI_POLICY', 'Select the current enabled policy and refresh after policy changes', 409);

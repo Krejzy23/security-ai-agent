@@ -1,9 +1,10 @@
+import { assetPreviewSchema, type AssetReview } from '@appsec/shared';
 import { workflowExportSchema, ciHistorySchema, ciRecordSchema, type CiWorkflowInput, type CiResult } from '@appsec/shared';
 import { z } from 'zod';
 import { securityPolicySchema, policyHistorySchema, scanGateSchema, gateHistorySchema, gateEvaluationSchema, type SecurityPolicyInput } from '@appsec/shared';
 import { cveMonitorSchema, cveScheduleSchema, type CveScheduleInput } from '@appsec/shared';
 import { vulnerabilityInventorySchema, vulnerabilityDetailSchema, workflowSchema, bulkWorkflowResultSchema, assetRiskSchema, type WorkflowInput, type BulkWorkflowInput, type AssetCriticality, comparisonResolutionSchema, type ComparisonResolveInput } from '@appsec/shared';
-import { errorResponseSchema, projectSchema, scanSchema, scanDetailSchema, findingSchema, scannerIdSchema, aiActionSchema, aiSettingsSchema, aiUsageSchema, memoryEntrySchema, evaluationSchema, reportSummarySchema, comparisonScanOptionsSchema, projectTrendSchema, zapSessionSchema } from '@appsec/shared';
+import { feedbackDetailSchema, errorResponseSchema, projectSchema, scanSchema, scanDetailSchema, findingSchema, scannerIdSchema, aiActionSchema, aiSettingsSchema, aiUsageSchema, memoryEntrySchema, evaluationSchema, reportSummarySchema, comparisonScanOptionsSchema, projectTrendSchema, zapSessionSchema } from '@appsec/shared';
 import type { ScannerId, AiProviderId, AiTool, RemoteZapInput } from '@appsec/shared';
 import type { findingReviewSchema, aiFeedbackSchema, projectNoteSchema, testObservationSchema } from '@appsec/shared';
 
@@ -33,6 +34,10 @@ async function data<T>(path: string, schema: z.ZodType<T>, method = 'GET', body?
   return z.object({ data: schema }).parse(await (await request(path, method, body)).json()).data;
 }
 export const auditApi = {
+  approvalSettings: () => data('/projects/approvals', z.object({ enabled: z.boolean() })),
+  preview: (target: AssetReview) => data('/projects/preview', assetPreviewSchema, 'POST', target),
+  approve: (preview: AssetPreview) => data('/projects/approve', projectSchema, 'POST', { reviewId: preview.reviewId, authorized: true }),
+  revoke: (id: string) => data('/projects/' + id + '/revoke', z.object({ revoked: z.literal(true) }), 'POST', { confirmed: true }),
   projects: () => data('/projects', z.array(projectSchema)),
   scanners: () => data('/scanners', z.array(scannerSchema)),
   zapSession: () => data('/scanners/zap/session', zapSessionSchema),
@@ -41,12 +46,13 @@ export const auditApi = {
   registerGitHub: (name: string, repository: string, branch: string) => data('/projects', projectSchema, 'POST', { name, sourceType: 'github', repository, branch, authorized: true }),
   scans: () => data('/scans', z.array(scanSchema)),
   scan: (id: string) => data(`/scans/${id}`, scanDetailSchema),
-  start: (projectId: string, scanners: ScannerId[], networkConsent: boolean, githubConsent = false, branch?: string, labConsent = false, activeConsent = false, remoteZap?: RemoteZapInput) => data('/scans', z.object({ id: z.string() }), 'POST', { projectId, scanners, networkConsent, githubConsent, labConsent, activeConsent, ...(remoteZap ? { remoteZap } : {}), ...(branch !== undefined ? { branch } : {}) }),
+  start: (projectId: string, scanners: ScannerId[], networkConsent: boolean, githubConsent = false, branch?: string, labConsent = false, activeConsent = false, remoteZap?: RemoteZapInput, retestOf?: string) => data('/scans', z.object({ id: z.string() }), 'POST', { projectId, scanners, networkConsent, githubConsent, retestOf, labConsent, activeConsent, ...(remoteZap ? { remoteZap } : {}), ...(branch !== undefined ? { branch } : {}) }),
   findings: (id: string) => data(`/scans/${id}/findings`, z.array(findingSchema)),
   cancel: (id: string) => data(`/scans/${id}/cancel`, scanDetailSchema, 'POST', {}),
   remove: (id: string) => data(`/scans/${id}`, z.object({ id: z.string() }), 'DELETE'),
 };
 export const aiApi = {
+  pair:(labelId:string)=>data('/ai/pairs', z.array(aiActionSchema),'POST',{labelId}),
   settings: () => data('/ai/settings', aiSettingsSchema),
   actions: (scanId: string) => data(`/ai/scans/${scanId}`, z.array(aiActionSchema)),
   usage: (scanId: string) => data(`/ai/scans/${scanId}/usage`, aiUsageSchema),
@@ -56,6 +62,7 @@ export const aiApi = {
   tool: (id: string, tool: AiTool) => data(`/ai/actions/${id}/tool`, aiActionSchema, 'POST', { approved: true, tool }),
 };
 export const memoryApi = {
+  feedbackDetail:(id:string)=>data(`/memory/feedback/${id}`,feedbackDetailSchema),
   entries: (projectId: string, offset = 0) => data(`/memory/projects/${projectId}?offset=${offset}`, z.array(memoryEntrySchema)),
   evaluation: (projectId: string) => data(`/memory/projects/${projectId}/evaluation`, evaluationSchema),
   review: (input: z.input<typeof findingReviewSchema>) => data('/memory/reviews', memoryEntrySchema, 'POST', input),
@@ -82,6 +89,7 @@ export const reportApi = {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
 };
+export type AssetPreview = z.infer<typeof assetPreviewSchema>;
 export type Project = z.infer<typeof projectSchema>;
 export type Scan = z.infer<typeof scanSchema>;
 export type ScanDetail = z.infer<typeof scanDetailSchema>;

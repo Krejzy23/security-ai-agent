@@ -42,6 +42,102 @@ describe('scan reporting', () => {
       description: 'Untrusted [text](https://bad.invalid) and synthetic-server-key', relativePath: '/private/sensitive.js', redactedEvidence: 'SYNTHETIC_RAW_SECRET', reviewStatus: 'confirmed', identifiers: ['CWE-79'], packageName: 'fixture-package', packageVersion: '1.2.3' }).run();
     return id;
   }
+  it('never silently substitutes an intervening scan when the original is removed', () => {
+    const source = scan('2026-02-01', 'completed', 'main', ['semgrep']);
+    const baselineFinding = finding(run(source, 'semgrep', '1'), 'absent');
+    scan('2026-02-02', 'completed', 'main', ['semgrep']);
+    const current = scan('2026-02-03', 'completed', 'main', ['semgrep']);
+    run(current, 'semgrep', '1');
+    database.db.update(scans).set({ retestOf: source }).where(eq(scans.id, current)).run();
+    const summary = reportSummarySchema.parse(service.build(current));
+    expect(summary.retestOf).toBe(source);
+    expect(summary.comparison?.notObservedFindings[0]?.findingId).toBe(baselineFinding);
+    database.db.delete(findings).where(eq(findings.id, baselineFinding)).run();
+    database.db.delete(scannerRuns).where(eq(scannerRuns.scanId, source)).run();
+    database.db.delete(scans).where(eq(scans.id, source)).run();
+    expect(service.build(current).comparison).toBeNull();
+    expect(() => service.build(current, source)).toThrow('earlier');
+  });
+
+  it('pins retests to their original scan and distinguishes recurrence, new evidence and lost coverage', () => {
+    const original = scan('2026-03-01');
+    finding(run(original, 'semgrep', '1.0'), 'coverage-gap');
+    const before = run(original, 'npm-audit', '10.0');
+    finding(before, 'returning');
+    finding(before, 'persistent');
+    finding(before, 'patched');
+    const middle = scan('2026-03-02');
+    finding(run(middle, 'npm-audit', '10.0'), 'persistent');
+    const current = scan('2026-03-03');
+    database.db.update(scans).set({ retestOf: original, sourceRevision: 'b'.repeat(40) }).where(eq(scans.id, current)).run();
+    database.db.update(scans).set({ sourceRevision: 'a'.repeat(40) }).where(eq(scans.id, original)).run();
+    const after = run(current, 'npm-audit', '10.0');
+    const returned = finding(after, 'returning');
+    finding(after, 'persistent');
+    finding(after, 'fresh');
+    run(current, 'semgrep', '2.0');
+    const report = reportSummarySchema.parse(service.build(current));
+    expect(report.comparison).toMatchObject({ previousScanId: original, previousRevision: 'a'.repeat(40), currentRevision: 'b'.repeat(40),
+      returningIds: [returned], notObservedCount: 1, newCount: 1, unchangedCount: 2,
+      inconclusiveFindings: [expect.objectContaining({ scannerId: 'semgrep' })] });
+    expect(report.comparison?.coverage.find(row => row.scannerId === 'semgrep')).toMatchObject({ before: '1.0', after: '2.0', reason: 'Scanner version changed' });
+    expect(report.comparison?.notObservedFindings.map(row => row.fingerprint)).toEqual(['patched']);
+    expect(service.build(current, middle).comparison?.returningIds).toEqual([returned]);
+    expect(service.build(current, middle).comparison?.previousScanId).toBe(middle);
+    expect(service.build(middle).comparison?.returningIds).toEqual([]);
+  });
+
+  it('explains changed adapter revisions and does not treat the absence as a verified fix', () => {
+    const first = scan('2026-03-16', 'completed', 'main', ['semgrep']);
+    finding(run(first, 'semgrep', '1.2'), 'original');
+    const second = scan('2026-03-17', 'completed', 'main', ['semgrep']);
+    const runId = run(second, 'semgrep', '1.2');
+    database.db.update(scannerRuns).set({ summary: { adapterRevision: 2 } }).where(eq(scannerRuns.id, runId)).run();
+    const compared = service.build(second).comparison!;
+    expect(compared.coverage[0]?.reason).toBe('Adapter revision changed');
+    expect(compared.inconclusiveFindings).toHaveLength(1);
+    expect(compared.notObservedFindings).toHaveLength(0);
+  });
+
+  it('explains partial checks and missing runs without inferring a fix', () => {
+    const baseline = scan('2026-03-10');
+    finding(run(baseline, 'semgrep', '1'), 'exception');
+    finding(run(baseline, 'npm-audit', '2'), 'unavailable');
+    const current = scan('2026-03-11', 'failed');
+    const check = run(current, 'semgrep', '1');
+    database.db.update(scannerRuns).set({ summary: { exceptions: 1 } }).where(eq(scannerRuns.id, check)).run();
+    const result = reportSummarySchema.parse(service.build(current)).comparison!;
+    expect(result.inconclusiveFindings).toHaveLength(2);
+    expect(result.notObservedFindings).toEqual([]);
+    expect(result.coverage.map(row => row.reason)).toEqual(['Missing retest run', 'Retest: incomplete checks']);
+    expect(renderMarkdown(service.build(current))).toContain('Inconclusive baseline findings: 2');
+  });
+
+  it('keeps observations unverified if source preparation failed despite a completed tool', () => {
+    const baseline = scan('2026-03-20', 'completed', null, ['semgrep']);
+    finding(run(baseline, 'semgrep', '1'), 'may-still-exist');
+    const current = scan('2026-03-21', 'failed', null, ['semgrep']);
+    run(current, 'semgrep', '1');
+    database.db.update(scans).set({ sourceError: 'Source unavailable' }).where(eq(scans.id, current)).run();
+    const comparison = service.build(current).comparison!;
+    expect(comparison.comparableScanners).toEqual([]);
+    expect(comparison.inconclusiveFindings).toHaveLength(1);
+    expect(comparison.notObservedCount).toBe(0);
+  });
+
+  it('does not infer recurrence from a failed check, a changed version or another branch', () => {
+    for (const [day, branch, version, status] of [
+      ['01', null, '1', 'completed'], ['02', null, '1', 'failed'],
+      ['03', 'elsewhere', '1', 'completed'], ['04', null, '2', 'completed'],
+      ['05', null, '1', 'completed'],
+    ] as const) {
+      const current = scan('2026-04-' + day, status, branch, ['semgrep']);
+      const runId = run(current, 'semgrep', version, status);
+      if (day === '01' || day === '05') finding(runId, 'continuous');
+      if (day === '05') expect(service.build(current).comparison?.returningIds).toEqual([]);
+    }
+  });
+
   it('tracks historical counts by scanner and distinguishes incomplete runs from zero findings', () => {
     const first = scan('2026-01-01');
     const second = scan('2026-01-02', 'failed');

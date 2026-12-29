@@ -25,7 +25,7 @@ import {
 } from "../../components/ui";
 
 type Comparison = NonNullable<ReportSummary["comparison"]>;
-type Group = "notObserved" | "unchanged" | "new";
+type Group = "notObserved" | "unchanged" | "new" | "returning" | "inconclusive";
 type OpenFinding = (scanId: string, findingId: string) => void;
 const severities = ["critical", "high", "medium", "low", "info", "unknown"];
 const severityOrder = new Map(severities.map((value, index) => [value, index]));
@@ -33,16 +33,21 @@ const pageSize = 25;
 
 export function ScanComparison({
   comparison,
+  preselect = false,
   scanId,
   createdAt,
   onOpenFinding,
 }: {
   comparison: Comparison;
+  preselect?: boolean;
   scanId: string;
   createdAt: string;
   onOpenFinding?: OpenFinding;
 }) {
-  const [group, setGroup] = useState<Group>("notObserved");
+  const [group, setGroup] = useState<Group>(
+    comparison.notObservedCount ? "notObserved" : comparison.inconclusiveFindings.length ? "inconclusive" :
+    comparison.returningIds.length ? "returning" : comparison.unchangedCount ? "unchanged" : "new",
+  );
   const [query, setQuery] = useState("");
   const [scanner, setScanner] = useState("");
   const [severity, setSeverity] = useState("");
@@ -68,7 +73,13 @@ export function ScanComparison({
           return;
         }
         setResolution(result);
-        setSelected([]);
+        const suggested = preselect && refresh === 0
+          ? result.entries
+              .filter(entry => entry.eligible && entry.status !== "accepted_risk")
+              .slice(0, comparisonResolutionBatchLimit)
+              .map(entry => entry.findingId)
+          : [];
+        setSelected(suggested);
       })
       .catch((error) => {
         if (active)
@@ -81,16 +92,21 @@ export function ScanComparison({
     return () => {
       active = false;
     };
-  }, [scanId, comparison.previousScanId, hasMissing, refresh]);
+  }, [scanId, comparison.previousScanId, hasMissing, refresh, preselect]);
 
   const previousTotal = comparison.unchangedCount + comparison.notObservedCount;
   const currentTotal = comparison.unchangedCount + comparison.newCount;
   const delta = currentTotal - previousTotal;
+  const returning = new Set(comparison.returningIds);
+  const observed = [...comparison.unchangedFindings, ...comparison.newFindings];
+  const recurring = observed.filter(row => returning.has(row.findingId));
+  const persistent = comparison.unchangedFindings.filter(row => !returning.has(row.findingId));
+  const fresh = comparison.newFindings.filter(row => !returning.has(row.findingId));
   const groups = [
     {
       id: "notObserved" as const,
-      label: "No longer observed",
-      detail: comparison.sameBranch ? "Potential fixes" : "Baseline only",
+      label: comparison.sameBranch ? "Not detected on retest" : "Baseline only",
+      detail: comparison.sameBranch ? "Review before confirming" : "Baseline only",
       count: comparison.notObservedCount,
       icon: CircleCheck,
       color: "text-emerald-300",
@@ -100,27 +116,36 @@ export function ScanComparison({
       id: "unchanged" as const,
       label: "Still present",
       detail: "Matching findings",
-      count: comparison.unchangedCount,
+      count: persistent.length,
       icon: ShieldAlert,
       color: "text-orange-300",
       active: "border-orange-400/60 bg-orange-500/10",
     },
     {
       id: "new" as const,
-      label: "New findings",
-      detail: "New observations",
-      count: comparison.newCount,
+      label: "New to baseline",
+      detail: "Absent from the selected baseline",
+      count: fresh.length,
       icon: CirclePlus,
       color: "text-sky-300",
       active: "border-sky-400/60 bg-sky-500/10",
+    },
+    {
+      id: "returning" as const, label: "Reappeared", detail: "Returned after a comparable absence",
+      count: recurring.length, icon: ShieldAlert, color: "text-rose-300", active: "border-rose-400/60 bg-rose-400/10",
+    },
+    {
+      id: "inconclusive" as const, label: "Unverified", detail: "Baseline findings without comparable coverage",
+      count: comparison.inconclusiveFindings.length, icon: Search, color: "text-amber-300", active: "border-amber-400/60 bg-amber-400/10",
     },
   ];
   const items =
     group === "notObserved"
       ? comparison.notObservedFindings
       : group === "unchanged"
-        ? comparison.unchangedFindings
-        : comparison.newFindings;
+        ? persistent
+        : group === "returning" ? recurring
+        : group === "inconclusive" ? comparison.inconclusiveFindings : fresh;
   const search = query.trim().toLowerCase();
   const filtered = items
     .filter(
@@ -149,7 +174,7 @@ export function ScanComparison({
     (currentPage + 1) * pageSize,
   );
   const rowScanId =
-    group === "notObserved" ? comparison.previousScanId : scanId;
+    (group === "notObserved" || group === "inconclusive") ? comparison.previousScanId : scanId;
   const currentGroup = groups.find((item) => item.id === group)!;
   const comparable = comparison.comparableScanners.length > 0;
   const showResolution = group === "notObserved" && comparison.sameBranch;
@@ -294,7 +319,21 @@ export function ScanComparison({
           classified by this comparison.
         </p>
       )}
-      {!comparable ? (
+      <div className="rounded-lg border border-slate-700 p-3 text-xs">
+        <p className="mb-2 break-all font-mono text-slate-300">
+          {comparison.previousRevision ?? "No baseline commit"} → {comparison.currentRevision ?? "No current commit"}
+        </p>
+        <p className="mb-1 font-medium">
+          Scanner coverage · {comparison.comparableScanners.length} of {comparison.coverage.length} comparable
+        </p>
+        {comparison.coverage.map(run => (
+          <div key={run.scannerId} className="flex flex-wrap justify-between gap-2 py-1">
+            <span>{scannerNames[run.scannerId] ?? run.scannerId} · {run.before ?? "—"} → {run.after ?? "—"}</span>
+            <span className={run.reason ? "text-amber-300" : "text-teal-300"}>{run.reason ?? "Comparable"}</span>
+          </div>
+        ))}
+      </div>
+      {!comparable && !comparison.inconclusiveFindings.length ? (
         <EmptyState
           title="No comparable scanner results"
           description="Run the same compatible scanner versions with complete coverage to compare findings."
@@ -302,7 +341,7 @@ export function ScanComparison({
       ) : (
         <>
           <div
-            className="grid gap-3 sm:grid-cols-3"
+            className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5"
             aria-label="Finding comparison groups"
           >
             {groups.map((item) => {
@@ -314,6 +353,10 @@ export function ScanComparison({
                   aria-pressed={group === item.id}
                   onClick={() => {
                     setGroup(item.id);
+                    if (item.id !== group) setSelected([]);
+                    setScanner("");
+                    setQuery("");
+                    setSeverity("");
                     setPage(0);
                   }}
                   className={`rounded-xl border p-4 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-300 ${
@@ -337,11 +380,13 @@ export function ScanComparison({
             })}
           </div>
           <p className="text-xs text-slate-400">
-            A finding no longer observed on a comparable scan is a potential fix
+            {group === "inconclusive" ? "These baseline findings could not be verified. Check the scanner reasons above before repeating the scan." :
+            group === "returning" ? "The same fingerprint returned after an earlier compatible check did not detect it. Review the current evidence before reopening the issue." :
+            <>A finding no longer observed on a comparable scan is a potential fix
             when the branch matches. Confirm it in Vulnerabilities. npm audit
             findings with the same rule, package and dependency location remain
             matched after a version change. Other matches use scanner
-            fingerprints.
+            fingerprints.</>}
           </p>
           <div className="grid gap-3 md:grid-cols-[minmax(0,1.5fr)_1fr_1fr]">
             <label className="relative">
@@ -370,8 +415,8 @@ export function ScanComparison({
                   setPage(0);
                 }}
               >
-                <option value="">All comparable scanners</option>
-                {comparison.comparableScanners.map((id) => (
+                <option value="">All scanners</option>
+                {comparison.coverage.map(({ scannerId: id }) => (
                   <option value={id} key={id}>
                     {scannerNames[id] ?? id}
                   </option>
@@ -411,9 +456,11 @@ export function ScanComparison({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="text-sm">
                   <p className="font-medium text-slate-200">
-                    Resolve after retest
+                    Confirm reviewed fixes
                   </p>
                   <p className="mt-1 text-xs text-slate-400">
+                    {preselect && !refresh && "Review suggested fixes. Accepted risks require manual selection. "}
+
                     {selected.length}/{comparisonResolutionBatchLimit} selected
                     · {eligibleFiltered.length} eligible in filtered results
                   </p>
@@ -448,7 +495,13 @@ export function ScanComparison({
                     type="button"
                     className={primary}
                     disabled={busy || !resolution || selected.length === 0}
-                    onClick={() => void resolveSelected()}
+                    onClick={() => {
+                      const hidden = selected.filter(id => !eligibleFiltered.includes(id)).length;
+                      const message = `Mark ${selected.length} findings as resolved after reviewing the evidence?`;
+                      if (window.confirm(hidden ? `${message} ${hidden} selected findings are hidden by filters.` : message)) {
+                        void resolveSelected();
+                      }
+                    }}
                   >
                     <CircleCheck size={16} />{" "}
                     {busy
@@ -595,7 +648,7 @@ export function ScanComparison({
                                 onOpenFinding(rowScanId, item.findingId)
                               }
                             >
-                              {group === "notObserved" ? "Previous" : "Current"}
+                              {rowScanId === scanId ? "Current" : "Previous"}
                               <ArrowRight size={14} />
                             </button>
                             {group === "unchanged" &&

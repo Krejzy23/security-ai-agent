@@ -77,6 +77,76 @@ describe('human-reviewed persistent memory', () => {
     await vi.waitFor(() => expect(ai.get(draft.id).status).toBe('completed'));
     return ai.get(draft.id);
   }
+  function replayFixture(){
+    const history=memory.review({...matching,...human,verdict:'confirmed',expectedPriority:'low',note:'private history'});
+    database.db.update(scans).set({createdAt:'2099-01-01T00:00:00.000Z'}).where(eq(scans.id,target.scanId)).run();
+    const label=memory.review({...target,...human,verdict:'confirmed',expectedPriority:'high',note:'held out'});
+    return {history,label};
+  }
+  it('holds out the target label, requires two local approvals and counts only complete pairs',async()=>{
+    const {history,label}=replayFixture();
+    const [a,b]=ai.preparePair(label.id);
+    expect(provider).not.toHaveBeenCalled();
+    expect(a.provider).toBe('ollama');
+    expect(b.model).toBe(a.model);
+    expect(a.memoryEntryIds).toEqual([]);
+    expect(b.memoryEntryIds).toEqual([history.id]);
+    expect(JSON.parse(b.context).finding).toEqual(JSON.parse(a.context).finding);
+    expect(b.context).not.toMatch(/held out|private history|confirmed.*high/);
+    expect(()=>ai.preparePair(label.id)).toThrow();
+    provider.mockResolvedValueOnce({text:JSON.stringify({...assessment,priority:'normal'}),inputTokens:100,outputTokens:20});
+    ai.approve(a.id,false,false);
+    await vi.waitFor(()=>expect(ai.get(a.id).status).toBe('completed'));
+    expect(ai.get(b.id).status).toBe('pending');
+    expect(memory.evaluate(projectId).comparisons).toEqual([]);
+    ai.approve(b.id,false,false);
+    await vi.waitFor(()=>expect(ai.get(b.id).status).toBe('completed'));
+    expect(memory.evaluate(projectId).comparisons).toMatchObject([{improved:1,degraded:0,baseline:{underestimated:1},memory:{correct:1}}]);
+    expect(memory.evaluate(otherProjectId).cases).toEqual([]);
+    const rerun=ai.preparePair(label.id);
+    ai.reject(rerun[0].id);
+    ai.reject(rerun[1].id);
+    expect(memory.evaluate(projectId).comparisons[0]?.memory.labeled).toBe(1);
+    expect(()=>memory.feedback({...human,actionId:b.id,rating:'helpful',expectedPriority:'high'})).toThrow();
+    memory.review({...target,...human,verdict:'confirmed',expectedPriority:'normal'});
+    expect(memory.evaluate(projectId).comparisons).toEqual([]);
+  });
+  it('rejects future history and blocks approval after memory revocation',()=>{
+    const first=memory.review({...target,...human,verdict:'confirmed',expectedPriority:'high'});
+    expect(()=>ai.preparePair(first.id)).toThrow();
+    const {history,label}=replayFixture();
+    const [a,b]=ai.preparePair(label.id);
+    memory.revoke(history.id);
+    expect(()=>ai.approve(a.id,false,false)).toThrow();
+    expect(()=>ai.approve(b.id,false,false)).toThrow();
+    expect(provider).not.toHaveBeenCalled();
+  });
+  it('derives retest evidence from coverage, without marking the finding resolved',async()=>{
+    const action=await complete();
+    const later='2099-01-02T00:00:00.000Z';
+    database.db.update(scans).set({createdAt:later,finishedAt:later,retestOf:target.scanId}).where(eq(scans.id,matching.scanId)).run();
+    const input={...human,actionId:action.id,rating:'helpful' as const,expectedPriority:'high' as const,
+      applied:true,retestScanId:matching.scanId};
+    expect(memory.feedback(input).observation).toBe('observed');
+    database.db.delete(findings).where(eq(findings.id,matching.findingId)).run();
+    expect(memory.feedback(input).observation).toBe('not_observed');
+    database.db.update(scannerRuns).set({status:'failed'}).where(eq(scannerRuns.scanId,matching.scanId)).run();
+    expect(memory.feedback(input).observation).toBe('inconclusive');
+    expect(memory.evaluate(projectId)).toMatchObject({applied:1,inconclusive:1,observed:0,not_observed:0});
+    database.db.delete(scannerRuns).where(eq(scannerRuns.scanId,matching.scanId)).run();
+    database.db.delete(scans).where(eq(scans.id,matching.scanId)).run();
+    expect(memory.evaluate(projectId).inconclusive).toBe(0);
+  });
+  it('uses the latest independent ratings and rejects unrelated retests',async()=>{
+    const action=await complete();
+    const input={...human,actionId:action.id,rating:'partial' as const,expectedPriority:'urgent' as const,
+      explanationRating:'incorrect' as const,remediationRating:'helpful' as const,applied:true};
+    expect(()=>memory.feedback({...input,retestScanId:foreign.scanId})).toThrow();
+    memory.feedback(input);
+    memory.feedback({...input,explanationRating:'partial'});
+    expect(memory.feedbackDetail(action.id).latest?.applied).toBe(true);
+    expect(memory.evaluate(projectId)).toMatchObject({applied:1,explanation:{partial:1,incorrect:0},remediation:{helpful:1},groups:[{underestimated:1}]});
+  });
   it('persists append-only provenance and changes only the human review field', () => {
     const before = database.db.select().from(findings).where(eq(findings.id, target.findingId)).get();
     const entry = memory.review({ ...target, ...human, verdict: 'confirmed', expectedPriority: 'high', note: 'token=synthetic-server-key' });

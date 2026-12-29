@@ -36,6 +36,36 @@ function scan({ observed = true, status = 'completed', branch = null, version = 
   return scanId;
 }
 describe('vulnerability lifecycle and CVE coverage', () => {
+  it('refuses closure on partial coverage and on a retest whose original evidence was removed', () => {
+    const baseline = scan();
+    const partial = scan({ observed: false, exceptions: 2 });
+    expect(service.comparisonResolution(partial, baseline).entries).toEqual([]);
+    const current = scan({ observed: false });
+    db.db.update(scans).set({ retestOf: baseline }).where(eq(scans.id, current)).run();
+    const candidate = service.comparisonResolution(current).entries[0]!;
+    expect(candidate.eligible).toBe(true);
+    new ScanService(db, config).remove(baseline);
+    expect(() => service.comparisonResolution(current)).toThrow('previous comparable');
+    expect(() => service.resolveComparison(current, { previousScanId: baseline,
+      targets: [{ findingId: candidate.findingId, expectedUpdatedAt: candidate.updatedAt }] })).toThrow('earlier');
+  });
+
+  it('stores the exact compared commits only on explicit verification and retains them after scan deletion', () => {
+    const baseline = scan({ branch: 'main' });
+    const id = service.inventory().findings[0]!.id;
+    const current = scan({ branch: 'main', observed: false });
+    db.db.update(scans).set({ sourceRevision: 'c'.repeat(40) }).where(eq(scans.id, baseline)).run();
+    db.db.update(scans).set({ sourceRevision: 'd'.repeat(40), retestOf: baseline }).where(eq(scans.id, current)).run();
+    expect(service.detail(id).history).toHaveLength(0);
+    const entry = service.comparisonResolution(current).entries[0]!;
+    service.resolveComparison(current, { previousScanId: baseline, targets: [{ findingId: entry.findingId, expectedUpdatedAt: null }] });
+    new ScanService(db, config).remove(current);
+    const event = vulnerabilityDetailSchema.parse(service.detail(id)).history[0]!;
+    expect(event.verification).toEqual({ baselineId: baseline, retestId: current, baselineRevision: 'c'.repeat(40), retestRevision: 'd'.repeat(40) });
+    expect(event.createdAt).toBe(event.current.updatedAt);
+    expect(event.current.status).toBe('resolved');
+  });
+
   it('retains workflow across repeat observations and keeps evidence redacted', () => {
     scan();
     const first = service.inventory().findings[0]!;
@@ -123,6 +153,8 @@ describe('vulnerability lifecycle and CVE coverage', () => {
     expect(inventory.findings).toHaveLength(125);
     expect(inventory.findings.every(item => item.workflow.status === 'resolved' && item.observation === 'not_observed')).toBe(true);
     expect(inventory.findings.find(item => item.id === first.id)?.workflow).toMatchObject({ priority: 'high', assignee: 'Team', note: 'Retain note', dueDate: '2026-02-01' });
+    expect(vulnerabilityDetailSchema.parse(service.detail(first.id)).history[0]?.verification)
+      .toEqual({ baselineId: baseline, retestId: current, baselineRevision: null, retestRevision: null });
     expect(service.detail(first.id).history[0]).toMatchObject({ previous: { status: 'in_progress' }, current: { status: 'resolved' }, reason: expect.stringContaining(current) });
     expect(db.db.select().from(findings).all()).toHaveLength(125);
     expect(() => service.resolveComparison(current, input)).toThrow('no longer eligible');

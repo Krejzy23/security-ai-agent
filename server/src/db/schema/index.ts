@@ -16,11 +16,21 @@ export const projects = sqliteTable('projects', {
   check('projects_source_type', sql`(${table.sourceType} = 'local' and ${table.defaultBranch} is null) or (${table.sourceType} = 'github' and ${table.defaultBranch} is not null)`),
 ]);
 
+export const assetApprovals = sqliteTable('asset_approvals', {
+  projectId: text('project_id').primaryKey().references(() => projects.id, { onDelete: 'cascade' }),
+  sourceType: text('source_type').notNull(),
+  sourceReference: text('source_reference').notNull(),
+  branch: text('branch'),
+  approvedAt: text('approved_at').notNull(),
+});
+
 export const scans = sqliteTable('scans', {
   id: text('id').primaryKey(),
   projectId: text('project_id').notNull().references(() => projects.id),
   mode: text('mode').notNull(),
   status: text('status', { enum: ['queued', 'running', 'completed', 'failed', 'cancelled'] }).notNull(),
+  // Keep the original UUID even if the baseline is deleted. Never silently substitute another scan.
+  retestOf: text('retest_of'),
   selectedScanners: text('selected_scanners', { mode: 'json' }).$type<string[]>().notNull(),
   sourceRevision: text('source_revision'),
   sourceBranch: text('source_branch'),
@@ -101,6 +111,7 @@ export const aiActions = sqliteTable('ai_actions', {
   createdAt: text('created_at').notNull(),
   approvedAt: text('approved_at'),
   finishedAt: text('finished_at'),
+  experiment: text('experiment', { mode: 'json' }).$type<import('@appsec/shared').AiExperiment>(),
   memoryEntryIds: text('memory_entry_ids', { mode: 'json' }).$type<string[]>().notNull().default([]),
 }, table => [
   index('ai_actions_scan_idx').on(table.scanId),
@@ -120,6 +131,11 @@ export const memoryEntries = sqliteTable('memory_entries', {
   kind: text('kind', { enum: ['finding_review', 'ai_feedback', 'project_note', 'test_observation'] }).notNull(),
   verdict: text('verdict', { enum: ['unreviewed', 'confirmed', 'false_positive'] }),
   expectedPriority: text('expected_priority', { enum: ['urgent', 'high', 'normal', 'low', 'unknown'] }),
+  explanationRating: text('explanation_rating', { enum: ['helpful', 'partial', 'incorrect'] }),
+  remediationRating: text('remediation_rating', { enum: ['helpful', 'partial', 'incorrect'] }),
+  applied: integer('applied', {mode:'boolean'}),
+  retestScanId: text('retest_scan_id').references(()=>scans.id, {onDelete:'set null'}),
+  observation: text('observation',{enum:['observed','not_observed','inconclusive']}),
   rating: text('rating', { enum: ['helpful', 'partial', 'incorrect'] }),
   outcome: text('outcome', { enum: ['passed', 'failed', 'inconclusive'] }),
   note: text('note').notNull(),
@@ -166,6 +182,9 @@ export const vulnerabilityWorkflows = sqliteTable('vulnerability_workflows', {
 
 export const vulnerabilityWorkflowEvents = sqliteTable('vulnerability_workflow_events', {
   id: integer('id').primaryKey({ autoIncrement: true }),
+  verification: text('verification', { mode: 'json' }).$type<{
+    baselineId: string; retestId: string; baselineRevision: string | null; retestRevision: string | null;
+  }>(),
   vulnerabilityId: text('vulnerability_id').notNull().references(() => vulnerabilityWorkflows.id),
   previous: text('previous', { mode: 'json' }).$type<Workflow>(),
   current: text('current', { mode: 'json' }).$type<Workflow>().notNull(),

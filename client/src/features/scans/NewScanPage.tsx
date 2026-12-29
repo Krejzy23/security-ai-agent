@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, Play, ShieldCheck } from "lucide-react";
 import type { ScannerId, SecurityPolicy } from "@appsec/shared";
-import type { Project, Scanner } from "../../lib/audit";
+import type { Project, Scanner, ScanDetail } from "../../lib/audit";
 import { auditApi, securityApi } from "../../lib/audit";
 import {
   Badge,
@@ -20,6 +20,7 @@ export function NewScanPage({
   projects,
   scanners,
   scannerLoading,
+  baseline,
   initialProject,
   initialScanner,
   initialBranch,
@@ -29,6 +30,7 @@ export function NewScanPage({
   projects: Project[];
   scanners: Scanner[];
   scannerLoading: boolean;
+  baseline?: ScanDetail;
   initialProject?: string;
   initialScanner?: ScannerId;
   initialBranch?: string;
@@ -36,15 +38,15 @@ export function NewScanPage({
   onAddAsset: () => void;
 }) {
   const [projectId, setProjectId] = useState(initialProject ?? "");
-  const [selected, setSelected] = useState<ScannerId[]>([
-    initialScanner ?? "npm-audit",
-  ]);
+  const [selected, setSelected] = useState<ScannerId[]>(
+    baseline?.selectedScanners ?? [initialScanner ?? "npm-audit"],
+  );
   const [branch, setBranch] = useState<string | undefined>(initialBranch);
   const [network, setNetwork] = useState(false);
   const [githubConsent, setGithubConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const project = projects.find((item) => item.id === projectId) ?? projects[0];
+  const project = projects.find((item) => item.id === projectId) ?? (baseline ? undefined : projects[0]);
   const [policy, setPolicy] = useState<SecurityPolicy | null>();
   const [policyError, setPolicyError] = useState("");
   const activeProjectId = project?.id;
@@ -85,8 +87,12 @@ export function NewScanPage({
     scanners.some((scanner) => scanner.id === id && scanner.networkRequired),
   );
   const remote = project?.sourceType === "github";
-  const effectiveBranch = branch ?? project?.defaultBranch ?? "";
+  const effectiveBranch = project?.approval === "browser" ? project.defaultBranch ?? "" : branch ?? project?.defaultBranch ?? "";
+  const changedScope = !!baseline && (enabled.length !== selected.length ||
+    (remote && effectiveBranch !== baseline.sourceBranch) || !baseline.selectedScanners);
   const ready =
+    !changedScope &&
+    (!baseline || !scannerLoading) &&
     !!project &&
     enabled.length > 0 &&
     (!requiresNetwork || network) &&
@@ -96,8 +102,8 @@ export function NewScanPage({
     <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.7fr)_minmax(280px,1fr)]">
       <div className="space-y-5">
         <Panel
-          title="Target"
-          description="Select a previously registered and explicitly authorized asset."
+          title={baseline ? "Verify a fix" : "Target"}
+          description={baseline ? "The original target is locked. Review the current source and authorize this run separately." : "Select a previously registered and explicitly authorized asset."}
         >
           {!project ? (
             <EmptyState
@@ -115,6 +121,7 @@ export function NewScanPage({
                 Asset
                 <select
                   className={field}
+                  disabled={!!baseline}
                   value={project.id}
                   onChange={(event) => {
                     setProjectId(event.target.value);
@@ -138,6 +145,7 @@ export function NewScanPage({
                   Branch
                   <input
                     className={field}
+                    readOnly={!!baseline || project.approval === "browser"}
                     value={effectiveBranch}
                     onChange={(event) => {
                       setBranch(event.target.value);
@@ -150,13 +158,42 @@ export function NewScanPage({
             </div>
           )}
         </Panel>
+        {baseline && (
+          <Panel title="Retest scope" description="This checks the current source with the original scanner set. A changed tool version may prevent verification.">
+            <div className="space-y-2 text-sm">
+              {baseline.sourceError && <p className="text-amber-300">The original scan had a source error. This run can collect new evidence but cannot confirm fixes against that baseline.</p>}
+              <p className="text-teal-300">
+                {remote ? "The retest fetches the latest commit on this branch." : "Save local changes before running the retest."}
+              </p>
+              <p>Original scan · {new Date(baseline.createdAt).toLocaleString()} · {baseline.id.slice(0, 8)}</p>
+              <p className="break-all font-mono text-xs text-slate-400">{baseline.sourceBranch ?? "Local working tree"} · {baseline.sourceRevision ?? "No recorded commit"}</p>
+              <p className="text-xs text-slate-400">Scanner versions · Original → Installed now</p>
+              {selected.map(id => {
+                const before = baseline.runs.find(run => run.scannerId === id);
+                const after = scanners.find(scanner => scanner.id === id);
+                const compatible = before?.version && before.version === after?.version && after.available && !baseline.sourceError &&
+                  before.status === "completed" && !before.summary?.exceptions;
+                return (
+                  <div key={id} className="flex flex-wrap justify-between gap-2 border-t border-slate-700 pt-2">
+                    <span>{scannerNames[id] ?? id}</span>
+                    <span className={compatible ? "text-teal-300" : "text-amber-300"}>
+                      {before?.version ?? "Unknown"} → {after?.available ? after.version : "Unavailable"}
+                      {before?.status !== "completed" || !!before.summary?.exceptions ? " · Incomplete baseline" : ""}
+                    </span>
+                  </div>
+                );
+              })}
+              {changedScope && !scannerLoading && <ErrorNotice message="The original branch or scanner set is unavailable. Restore the original scope before retesting." />}
+            </div>
+          </Panel>
+        )}
         <Panel
           title="Scanner selection"
-          description="Select the checks you want to run against this asset."
+          description={baseline ? "Locked to the original scan." : "Select the checks you want to run against this asset."}
           action={
             <button
               className={secondary}
-              disabled={scannerLoading}
+              disabled={scannerLoading || !!baseline}
               onClick={() => {
                 setSelected(
                   scanners
@@ -179,8 +216,8 @@ export function NewScanPage({
             />
           ) : (
             <div className="space-y-2">
-              {scanners.map((scanner) => {
-                const checked = enabled.includes(scanner.id);
+              {scanners.filter(scanner => !baseline || selected.includes(scanner.id)).map((scanner) => {
+                const checked = selected.includes(scanner.id);
                 return (
                   <label
                     key={scanner.id}
@@ -194,7 +231,7 @@ export function NewScanPage({
                       className="mt-1"
                       type="checkbox"
                       checked={checked}
-                      disabled={!scanner.available}
+                      disabled={!!baseline || !scanner.available}
                       onChange={(event) => {
                         setSelected((previous) =>
                           event.target.checked
@@ -228,7 +265,7 @@ export function NewScanPage({
         </Panel>
       </div>
       <Panel
-        title="Review & launch"
+        title={baseline ? "Confirm retest" : "Review & launch"}
         description="Every audit stays within the selected source scope."
         className="xl:sticky xl:top-24"
       >
@@ -285,6 +322,7 @@ export function NewScanPage({
                   <button
                     className={secondary}
                     disabled={
+                      !!baseline ||
                       !missingRequired.some((id) =>
                         scanners.some(
                           (scanner) => scanner.id === id && scanner.available,
@@ -358,6 +396,10 @@ export function NewScanPage({
                   network,
                   !!remote && githubConsent,
                   remote ? effectiveBranch : undefined,
+                  false,
+                  false,
+                  undefined,
+                  baseline?.id,
                 )
                 .then((result) => {
                   setNetwork(false);
@@ -375,7 +417,7 @@ export function NewScanPage({
             }}
           >
             <Play size={16} fill="currentColor" />
-            {busy ? "Starting…" : "Launch scan"}
+            {busy ? "Starting…" : baseline ? "Run retest" : "Launch scan"}
           </button>
         </div>
       </Panel>

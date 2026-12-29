@@ -98,7 +98,7 @@ export function CveAutomation({
   const project = projects.find((row) => row.id === projectId);
   const remote = project?.sourceType === "github";
   const ready =
-    !!project && network && (!remote || (github && !!branch.trim())) && !busy;
+    !!project && project.approval !== "revoked" && network && (!remote || (github && !!branch.trim())) && !busy;
   const resetConsent = () => {
     setNetwork(false);
     setGithub(false);
@@ -164,7 +164,7 @@ export function CveAutomation({
                 }}
               >
                 <option value="">Select asset</option>
-                {projects.map((row) => (
+                {projects.filter(row => row.approval !== "revoked").map((row) => (
                   <option key={row.id} value={row.id}>
                     {row.name} · {row.sourceType}
                   </option>
@@ -176,6 +176,7 @@ export function CveAutomation({
                 Exact branch
                 <input
                   className={field}
+                  readOnly={project?.approval === "browser"}
                   value={branch}
                   maxLength={200}
                   disabled={busy}

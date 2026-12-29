@@ -362,7 +362,7 @@ export function VulnerabilityTimeline({
 }: {
   item: Vulnerability;
   revision: number;
-  navigate: (scanId: string) => void;
+  navigate: (scanId: string, baselineScanId?: string) => void;
   onOpen: (scanId: string, findingId: string) => void;
 }) {
   const [detail, setDetail] = useState<VulnerabilityDetail>();
@@ -441,7 +441,15 @@ export function VulnerabilityTimeline({
                     {event.current.status.replaceAll("_", " ")}
                   </p>
                 )}
-                {event.reason && (
+                {event.verification && (
+                  <div className="space-y-1 break-all rounded-lg border border-teal-800 p-3">
+                    <p className="text-teal-300">Manually confirmed · {formatDate(event.createdAt)}</p>
+                    <p>Original · {event.verification.baselineId} · {event.verification.baselineRevision ?? "No commit recorded"}</p>
+                    <p>Retest · {event.verification.retestId} · {event.verification.retestRevision ?? "No commit recorded"}</p>
+                    <button className={secondary} onClick={() => navigate(event.verification!.retestId, event.verification!.baselineId)}>Open comparison</button>
+                  </div>
+                )}
+                {!event.verification && event.reason && (
                   <p className="break-words text-slate-300">{event.reason}</p>
                 )}
               </div>
@@ -475,6 +483,7 @@ export function VulnerabilityTimeline({
                   {formatDate(run.createdAt)} ·{" "}
                   {run.version ?? "Unknown version"}
                 </p>
+                <p className="break-all font-mono text-slate-400">Scan {run.scanId}</p>
                 {run.revision && (
                   <p className="break-all text-slate-400">
                     Commit {run.revision}
@@ -487,6 +496,10 @@ export function VulnerabilityTimeline({
                   >
                     Scan report
                   </button>
+                  {item.mode === "static" && run.scanId !== item.scanId && run.createdAt >= item.lastSeen &&
+                    !["running", "queued"].includes(run.scannerStatus) && (
+                      <button className={secondary} onClick={() => navigate(run.scanId, item.scanId)}>Compare evidence</button>
+                    )}
                   {run.findingId && (
                     <button
                       className={secondary}

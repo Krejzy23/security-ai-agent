@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { fileURLToPath } from 'node:url';
 import { loadEnvFile } from 'node:process';
 import { existsSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
 import { githubRepositorySchema } from '@appsec/shared';
 
 const root = new URL('../../../', import.meta.url);
@@ -21,6 +22,7 @@ const labTargetSchema = z.object({ projectRoot: z.string().min(1).max(4096), zap
 const envSchema = z.object({
   PORT: z.coerce.number().int().min(1024).max(65535).default(4317),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+  APPSEC_ASSET_APPROVALS: z.enum(['true', 'false']).default('false'),
   APPROVED_PROJECT_ROOTS: z.string().default('[]'),
   APPROVED_GITHUB_REPOS: z.string().default('[]'),
   APPSEC_GITHUB_TOKEN: z.string().max(500).regex(/^[A-Za-z0-9_]+$/).optional(),
@@ -81,7 +83,10 @@ export function parseConfig(env: NodeJS.ProcessEnv) {
   try {
     labTargets = z.array(labTargetSchema).max(100).parse(JSON.parse(parsed.data.APPSEC_LAB_TARGETS));
     if (new Set(labTargets.map(target => target.projectRoot)).size !== labTargets.length ||
-        labTargets.some(target => !approvedRoots.includes(target.projectRoot) ||
+        // A lab mapping describes a target. Source access is resolved from the
+        // current project grant at scan time, including after a revocation.
+        labTargets.some(target => !isAbsolute(target.projectRoot) || resolve(target.projectRoot) !== target.projectRoot ||
+          target.projectRoot === '/' || target.projectRoot.includes('\0') ||
           [parsed.data.PORT, 5173, Number(new URL(parsed.data.ZAP_API_URL ?? 'http://127.0.0.1:8080').port), Number(new URL(parsed.data.MOBSF_API_URL ?? 'http://127.0.0.1:8000').port)].includes(target.zapUrl ? Number(new URL(target.zapUrl).port) : -1))) throw new Error();
     if ([parsed.data.ZAP_API_URL, parsed.data.MOBSF_API_URL].some(url => url && [parsed.data.PORT, 5173].includes(Number(new URL(url).port)))) throw new Error();
   } catch { throw new Error('Invalid isolated lab configuration'); }
@@ -97,6 +102,7 @@ export function parseConfig(env: NodeJS.ProcessEnv) {
     host: '127.0.0.1' as const,
     databasePath: fileURLToPath(new URL('data/appsec.sqlite', root)),
     clientPath: fileURLToPath(new URL('client/dist', root)),
+    assetApprovals: parsed.data.APPSEC_ASSET_APPROVALS === 'true',
     approvedRoots,
     approvedGitHubRepos,
     githubToken: parsed.data.APPSEC_GITHUB_TOKEN,

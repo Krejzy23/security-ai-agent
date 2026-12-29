@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, realpathSync, symlinkSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Server } from 'node:http';
@@ -16,9 +16,10 @@ describe('foundation', () => {
   let database: AppDatabase;
   let server: Server;
   let url: string;
-  const config = parseConfig({ PORT: '4317' });
+  let config = parseConfig({ PORT: '4317' });
 
   beforeEach(async () => {
+    config = parseConfig({ PORT: '4317' });
     directory = mkdtempSync(join(tmpdir(), 'appsec-test-'));
     database = openDatabase(join(directory, 'test.sqlite'));
     applyMigrations(database);
@@ -62,6 +63,87 @@ describe('foundation', () => {
       req.on('error', reject);
       req.end(options.body);
     });
+
+  async function assetClient() {
+    const session = await request('/api/session', { headers: { 'X-AppSec-Client': '1' } });
+    const headers = { Origin: 'http://127.0.0.1:5173', 'Content-Type': 'application/json',
+      Authorization: 'Bearer ' + (await session.json()).data.token };
+    return (path: string, body?: unknown) => request('/api/' + path, {
+      method: body === undefined ? 'GET' : 'POST', headers, body: JSON.stringify(body),
+    });
+  }
+
+  it('keeps approval management opt-in and protects environment grants', async () => {
+    const api = await assetClient();
+    const target = { name: 'Existing repo', sourceType: 'github', repository: 'demo/site', branch: 'main' };
+    expect((await api('projects/preview', target)).status).toBe(403);
+    expect((await api('projects', { ...target, authorized: true })).status).toBe(403);
+    config.approvedGitHubRepos.push('demo/site');
+    const registered = await api('projects', { ...target, authorized: true });
+    expect(registered.status).toBe(201);
+    const id = (await registered.json()).data.id;
+    config.assetApprovals = true;
+    expect((await api('projects/' + id + '/revoke', { confirmed: true })).status).toBe(409);
+    expect((await (await api('projects')).json()).data[0].approval).toBe('environment');
+    expect(database.sqlite.prepare('SELECT * FROM asset_approvals').all()).toHaveLength(0);
+  });
+
+  it('reviews canonical paths, rejects links and preserves history on revocation and restoration', async () => {
+    config.assetApprovals = true;
+    const api = await assetClient();
+    const root = realpathSync(directory);
+    const path = join(root, 'demo');
+    mkdirSync(path);
+    symlinkSync(path, join(root, 'alias'));
+    const target = { name: 'Demo', sourceType: 'local', path };
+    for (const invalid of ['/', 'relative', path + '/../demo', join(root, 'alias'), join(root, 'missing')]) {
+      expect((await api('projects/preview', { ...target, path: invalid })).status).toBe(400);
+    }
+    const preview = (await (await api('projects/preview', { ...target, path: path + '/' })).json()).data;
+    expect(preview.target.path).toBe(path);
+    expect((await api('projects/approve', preview)).status).toBe(400);
+    expect((await api('projects/approve', { reviewId: preview.reviewId, authorized: true, environment: true })).status).toBe(400);
+    const result = await api('projects/approve', { reviewId: preview.reviewId, authorized: true });
+    expect(result.status).toBe(201);
+    const id = (await result.json()).data.id;
+    const schedule = await api('cve-monitor/schedules', { projectId: id, intervalHours: 6, networkConsent: true, githubConsent: false });
+    expect(schedule.status).toBe(201);
+    expect(database.sqlite.prepare('SELECT enabled FROM cve_schedules WHERE project_id = ?').pluck().get(id)).toBe(1);
+    expect(config.approvedRoots).toEqual([]);
+    config.assetApprovals = false;
+    expect((await api('scans', { projectId: id, scanners: ['semgrep'] })).status).toBe(403);
+    config.assetApprovals = true;
+    expect((await (await api('projects')).json()).data[0].approval).toBe('browser');
+    expect((await api('projects/approve', { reviewId: preview.reviewId, authorized: true })).status).toBe(409);
+    applyMigrations(database);
+    expect((await api('projects/' + id + '/revoke', { confirmed: false })).status).toBe(400);
+    expect((await api('projects/' + id + '/revoke', { confirmed: true })).status).toBe(200);
+    expect((await api('scans', { projectId: id, scanners: ['semgrep'] })).status).toBe(403);
+    expect((await (await api('projects')).json()).data[0].approval).toBe('revoked');
+    const restore = (await (await api('projects/preview', target)).json()).data;
+    expect(restore.existingId).toBe(id);
+    expect(database.sqlite.prepare('SELECT enabled FROM cve_schedules WHERE project_id = ?').pluck().get(id)).toBe(0);
+    expect((await api('projects/approve', { reviewId: restore.reviewId, authorized: true })).status).toBe(200);
+    expect((await (await api('projects')).json()).data).toHaveLength(1);
+    expect(database.sqlite.prepare('SELECT enabled FROM cve_schedules WHERE project_id = ?').pluck().get(id)).toBe(0);
+  });
+
+  it('scopes GitHub approvals to an exact repository and branch and retains network consent', async () => {
+    config.assetApprovals = true;
+    const api = await assetClient();
+    const target = { name: 'Git', sourceType: 'github', repository: 'https://github.com/Owner/Example.git', branch: 'release/v1' };
+    for (const repository of ['https://github.com.evil.example/a/b', 'https://token@github.com/a/b', 'a/b/tree/main', 'a/b?query']) {
+      expect((await api('projects/preview', { ...target, repository })).status).toBe(400);
+    }
+    const preview = (await (await api('projects/preview', target)).json()).data;
+    expect(preview.target.repository).toBe('owner/example');
+    const project = (await (await api('projects/approve', { reviewId: preview.reviewId, authorized: true })).json()).data;
+    const scan = { projectId: project.id, scanners: ['semgrep'] };
+    expect((await api('scans', { ...scan, branch: 'main', githubConsent: true })).status).toBe(403);
+    expect((await api('scans', scan)).status).toBe(403);
+    expect((await api('projects/' + project.id + '/revoke', { confirmed: true })).status).toBe(200);
+    expect((await api('scans', { ...scan, branch: target.branch, githubConsent: true })).status).toBe(403);
+  });
 
   it('creates tables and reapplies migrations safely', () => {
     applyMigrations(database);

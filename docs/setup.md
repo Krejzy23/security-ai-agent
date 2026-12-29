@@ -4,7 +4,7 @@ Local-first application security workspace for explicitly authorized projects. S
 
 ## macOS setup
 
-Requires Node.js 22.12+ (22.22.3 recommended) and npm 10+. A compatible native SQLite binary is required; Xcode command line tools may be needed if compilation is required.
+Requires Node.js 24.24.0 or later within 24.x and npm 10+. A compatible native SQLite binary is required; Xcode command line tools may be needed if compilation is required.
 
 ```sh
 npm ci
@@ -36,6 +36,23 @@ npm run build
 ## Database
 
 SQLite is stored in gitignored `data/appsec.sqlite`. Drizzle schema changes use `npm run db:generate` and `npm run db:migrate`. Review generated migrations before applying them and back up existing data using SQLite's backup facilities. The server checks database readiness via the health route. Migrations are explicit.
+
+## Asset approvals
+
+For existing installations, stop the backend, back up SQLite and run `npm run db:migrate` once. The migration adds an empty approval table. Existing registrations and scan history remain intact.
+
+The default mode uses server allowlists. To let the authenticated local UI grant access to additional sources, set `APPSEC_ASSET_APPROVALS=true` in the root `.env` and restart the backend once. Only enable this on a trusted single-user workstation. Anyone with access to the local UI session can then approve additional projects.
+
+1. In **Assets → Add asset**, enter an exact absolute directory or a GitHub slug such as `owner/repo` or `https://github.com/owner/repo.git` plus the exact branch.
+2. Select **Review target**. Verify the canonical path or normalized repository and branch. The preview expires after five minutes. It checks GitHub syntax offline. Actual GitHub access still requires per-scan network consent.
+3. Confirm ownership or explicit audit permission and choose **Approve & register**. SQLite stores this approval across restarts. Approving a project grants no additional lab URLs, artifacts, paid AI calls or recurring checks.
+4. Use **Revoke** and confirm to block future scans, cancel queued work, signal running jobs to stop and pause CVE schedules. Earlier reports remain accessible. **Review access** restores the original project ID and scope. Re-enable paused schedules separately.
+
+Environment entries take precedence. Edit the server lists and restart to remove those permissions. If a browser grant also exists, revoke it after removing the environment entry. Setting the switch to false suspends browser grants without erasing them. Re-enabling the switch restores stored grants. The workflow below describes registration with environment lists.
+
+### Moving existing registrations to Assets
+
+With the server stopped, back up SQLite and the private configuration. Use the existing project IDs when transferring approvals. Verify the source type, exact reference and registered branch before removing matching entries from the environment lists. A repository grant in SQLite applies to its registered branch only. Retain all independent Testing Lab restrictions. A lab mapping alone grants no project access. Restart and check the approval column in Assets.
 
 ## Run a first audit
 
@@ -93,7 +110,7 @@ APPROVED_GITHUB_REPOS=["your-account/your-repository"]
 
 For private repositories, optionally set `APPSEC_GITHUB_TOKEN` in the private `.env` or shell to a least-privilege, read-only GitHub token restricted to the approved repositories. The token stays server-side and is used only for the authenticated HTTPS fetch. It is not accepted through the API or stored in SQLite. Public repositories work without a token.
 
-Choose **GitHub repository** in the project registration form and enter the approved identifier and default branch (e.g. `main`). A branch can be overridden on each scan. Confirm GitHub network access independently from npm audit consent. Registration itself does not contact GitHub.
+Choose **GitHub repository** in the project registration form and enter the approved identifier and default branch (e.g. `main`). Only environment-approved repositories support branch overrides. Browser approvals cover the reviewed branch only. Confirm GitHub network access independently from npm audit consent. Registration itself does not contact GitHub.
 
 For each GitHub scan, the server creates a private temporary Git repository, shallow-fetches the exact branch ref over HTTPS from github.com, verifies the full commit SHA, checks the tree against file/count limits, and checks out that commit detached. The same checkout is used for all selected scanners. The branch and verified commit appear in scan details and are saved with scan history. Source preparation failures are separate from scanner findings.
 
@@ -329,3 +346,14 @@ Open **DevSecOps → GitHub Actions** and select a registered GitHub asset still
 5. Download and unpack `appsec-gate-<run-id>-<attempt>` in Actions. Import only `appsec-ci-result.json` on the integration screen. The artifact has counts, fixed check labels, scanner status/version, policy ID/version and exact commit IDs, with a seven-day retention request. It excludes source code, raw scanner output, file names and finding evidence. The imported summary is explicitly **unverified** and separate from real local scans and gates. Reimport of the same attempt is idempotent and conflicting summaries are rejected. GitHub remains the source of truth for the run's actual conclusion. An infrastructure failure before the gate may have no summary artifact.
 
 New policy versions require regenerating and updating the workflow. The CI runner uses the existing scan and gate services with a temporary in-memory database and never calls the local API. No new runtime dependencies or GitHub credentials are required by the generator. Apply the local database migration with `npm run db:migrate` before using CI history. SARIF, automatic synchronization and cross-commit regression comparison are subsequent extensions.
+
+## Fix verification
+
+After upgrading, back up SQLite, apply `npm run db:migrate` and restart the API. Existing scans remain available as baselines.
+
+1. Choose **Vulnerabilities → Retest original scan**, **Scan findings → Retest scan**, or **Scans → Retest scan** for a finished static run. The review uses the same asset, branch and full original scanner selection. A local scan reads the current working tree. GitHub fetches the current tip of the approved branch and records its commit. Inspect tool versions before launch. Give fresh consent whenever network access is required. Lab tests need separate scope and consent in Testing Lab.
+2. After **Run retest**, the scan keeps its original baseline ID even when other scans intervene. **Scan comparison** shows revisions, compatible versions and coverage gaps. Select another earlier static baseline to investigate a different interval. Cross-branch results are read-only.
+3. Review findings that are still present, absent, new, returning after a compatible absence or unverified. A partial check, missing run, changed adapter or incompatible version cannot prove absence. A completed check only speaks for its own scanner. Dependency changes may retain the same advisory at the same installation location. A drop in findings alone does not confirm remediation.
+4. Review the suggested selection, clear or adjust it, then confirm **Mark as resolved**. Only the latest eligible same-branch results pass the transactional recheck. Accepted risks require deliberate selection. A concurrent edit or a newer attempt can invalidate the batch. Workflow history retains the confirmation time, both scan IDs and available revisions. Reappearance preserves the previous human verdict until deliberately reopened.
+
+Scan verification uses stored scanner evidence and requires no AI provider. Markdown and JSON exports include comparison coverage, revisions and reappearance information.

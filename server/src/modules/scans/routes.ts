@@ -5,11 +5,12 @@ import { z } from 'zod';
 import type { AppDatabase } from '../../db/client.js';
 import type { Config } from '../../config/index.js';
 import { projects } from '../../db/schema/index.js';
+import { approval, requireManagement, reviewTarget, registerApproved, revokeApproval } from '../projects/approvals.js';
 import { approvedProject, InputError } from '../projects/source.js';
 import { approvedRepository } from '../projects/github.js';
 import { scannerRegistry } from '../scanners/registry.js';
 import type { ScanService } from './service.js';
-import { registerProjectSchema, startScanSchema, workflowInputSchema, bulkWorkflowSchema, vulnerabilityIdSchema, assetCriticalitySchema, cveScheduleInputSchema, securityPolicyInputSchema, ciWorkflowInputSchema, ciResultSchema, comparisonResolveInputSchema } from '@appsec/shared';
+import { assetReviewSchema, registerProjectSchema, startScanSchema, workflowInputSchema, bulkWorkflowSchema, vulnerabilityIdSchema, assetCriticalitySchema, cveScheduleInputSchema, securityPolicyInputSchema, ciWorkflowInputSchema, ciResultSchema, comparisonResolveInputSchema } from '@appsec/shared';
 import { aiRoutes } from '../ai/routes.js';
 import { AiService } from '../ai/service.js';
 import { memoryRoutes } from '../memory/routes.js';
@@ -45,8 +46,42 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   });
   router.get('/projects', (_req, res) => { res.json({ data: database.db.select().from(projects).all().map(project => {
       const target = project.sourceType === 'local' ? config.lab.targets.find(item => item.projectRoot === project.sourceReference) : undefined;
-      return { ...project, ...(target ? { lab: { zapUrl: target.zapUrl, zapCrawlUrls: target.zapCrawlUrls, zapActiveUrl: target.zapActiveUrl, artifact: target.artifact, dynamicAndroid: target.dynamicAndroid, expo: target.expo } } : {}) };
+      return { ...project, approval: approval(database, config, project), ...(target ? { lab: { zapUrl: target.zapUrl, zapCrawlUrls: target.zapCrawlUrls, zapActiveUrl: target.zapActiveUrl, artifact: target.artifact, dynamicAndroid: target.dynamicAndroid, expo: target.expo } } : {}) };
     }) }); });
+  router.get('/projects/approvals', (_req, res) => {
+    res.json({ data: { enabled: config.assetApprovals } });
+  });
+  // Keep the reviewed scope server-side. No filesystem grant is created by a preview.
+  const reviews = new Map<string, { preview: Awaited<ReturnType<typeof reviewTarget>>; expires: number }>();
+  router.post('/projects/preview', async (req, res) => {
+    requireManagement(config);
+    const preview = await reviewTarget(database, config, assetReviewSchema.parse(req.body));
+    const reviewId = randomUUID();
+    for (const [id, entry] of reviews) if (entry.expires <= Date.now()) reviews.delete(id);
+    if (reviews.size >= 32) reviews.delete(reviews.keys().next().value!);
+    reviews.set(reviewId, { preview, expires: Date.now() + 300_000 });
+    res.json({ data: { ...preview, reviewId } });
+  });
+  const confirmation = z.object({ reviewId: z.uuid(), authorized: z.literal(true) }).strict();
+  router.post('/projects/approve', async (req, res) => {
+    requireManagement(config);
+    const { reviewId } = confirmation.parse(req.body);
+    const entry = reviews.get(reviewId);
+    reviews.delete(reviewId);
+    if (!entry || entry.expires <= Date.now())
+      throw new InputError('STALE_REVIEW', 'Review the target again before approval.', 409);
+    const preview = await reviewTarget(database, config, entry.preview.target);
+    if (preview.existingId !== entry.preview.existingId || preview.environment !== entry.preview.environment)
+      throw new InputError('STALE_REVIEW', 'Asset changed. Review the target again.', 409);
+    res.status(preview.existingId ? 200 : 201).json({ data: registerApproved(database, preview) });
+  });
+  router.post('/projects/:id/revoke', (req, res) => {
+    z.object({ confirmed: z.literal(true) }).strict().parse(req.body);
+    const { schedules, jobs } = revokeApproval(database, config, z.uuid().parse(req.params.id));
+    for (const job of jobs) service.cancel(job.id);
+    for (const schedule of schedules) monitor.pause(schedule.id);
+    res.json({ data: { revoked: true } });
+  });
   router.get('/projects/:id/trend', (req, res) => { res.json({ data: projectTrend(database, z.uuid().parse(req.params.id)) }); });
   router.post('/projects', async (req, res) => {
     const input = registerProjectSchema.parse(req.body);
@@ -73,7 +108,8 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   router.get('/scans', (_req, res) => { res.json({ data: service.list() }); });
   router.post('/scans', async (req, res) => {
     const input = startScanSchema.parse(req.body);
-    const id = await service.start(input.projectId, input.scanners, input.branch, input.githubConsent, input.labConsent, input.activeConsent, undefined, input.remoteZap);
+    const id = await service.start(input.projectId, input.scanners, input.branch, input.githubConsent, input.labConsent, input.activeConsent, undefined, input.remoteZap,
+      input.retestOf ? { baselineId: input.retestOf, networkConsent: input.networkConsent } : undefined);
     res.status(202).json({ data: { id } });
   });
   router.delete('/scans/:id', (req, res) => { const id = z.uuid().parse(req.params.id); monitor.reconcile(); res.json({ data: service.remove(id) }); });

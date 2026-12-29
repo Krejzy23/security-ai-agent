@@ -177,8 +177,8 @@ export function ConfigurationsPage({
               <h3 className="text-sm font-semibold">Authorized sources</h3>
               <p className="mt-1 text-xs leading-relaxed text-slate-400">
                 Canonical directories and exact GitHub repository identifiers
-                are maintained in APPROVED_PROJECT_ROOTS and
-                APPROVED_GITHUB_REPOS in the server configuration.
+                can be approved in Assets when APPSEC_ASSET_APPROVALS is enabled.
+                Environment approvals remain controlled by the server.
               </p>
             </div>
           </div>

@@ -1,3 +1,4 @@
+import { checkStillApproved, projectConfig } from '../projects/approvals.js';
 import { randomUUID } from 'node:crypto';
 import { eq, inArray, desc, sql } from 'drizzle-orm';
 import type { AppDatabase } from '../../db/client.js';
@@ -48,28 +49,41 @@ export class ScanService {
       return zap ? { ...finding, title: zap.title, description: zap.description, zap } : finding;
     });
   }
-  async start(projectId: string, selected: ScannerId[] = ['npm-audit'], branch?: string, githubConsent = false, labConsent = false, activeConsent = false, monitorRunId?: string, remoteZap?: RemoteZapInput) {
+  async start(projectId: string, selected: ScannerId[] = ['npm-audit'], branch?: string, githubConsent = false, labConsent = false, activeConsent = false, monitorRunId?: string, remoteZap?: RemoteZapInput, retest?: { baselineId: string; networkConsent: boolean }) {
     if (this.stopped || this.pending.length >= 20) throw new InputError('BUSY', 'Scan queue is full or shutting down', 503);
     const project = this.database.db.select().from(projects).where(eq(projects.id, projectId)).get();
     if (!project) throw new InputError('NOT_FOUND', 'Project not found', 404);
+    const scope = projectConfig(this.database, this.config, project, branch);
+    const retestOf = retest?.baselineId;
+    if (retest && selected.some(id => id === 'npm-audit' || id === 'osv-scanner') && !retest.networkConsent)
+      throw new InputError('NETWORK_CONSENT', 'A retest needs fresh consent for external dependency checks', 403);
     const lab = selected.find(isLabScanner);
     const remote = remoteZap === undefined ? undefined : remoteZapInputSchema.parse(remoteZap);
     if (remote) {
       if (!labConsent || selected.length !== 1 || lab !== (remote.crawlUrls ? 'zap-crawl' : 'zap-passive') || activeConsent || branch !== undefined || githubConsent || monitorRunId) {
         throw new InputError('LAB_CONSENT', 'Remote testing requires a separately approved passive ZAP scan or controlled crawl', 403);
       }
-      await this.authorizeRemoteAsset(project);
+      await this.authorizeRemoteAsset(project, scope);
     } else if (lab) {
       if (!labConsent || selected.length !== 1 || project.sourceType !== 'local' || branch !== undefined || githubConsent) {
         throw new InputError('LAB_CONSENT', 'Select one isolated lab scanner on an authorized local project and explicitly approve the run', 403);
       }
       if ((lab === 'zap-active' || lab === 'mobsf-dynamic') && !activeConsent) throw new InputError('LAB_CONSENT', 'Active testing requires separate explicit consent', 403);
-      labTarget(this.config, project.sourceReference, lab);
+      labTarget(scope, project.sourceReference, lab);
     }
-    const sourceBranch = remote ? null : await authorizeSource(project, this.config, branch, githubConsent);
+    const sourceBranch = remote ? null : await authorizeSource(project, scope, branch, githubConsent);
     if (this.stopped || this.pending.length >= 20) throw new InputError('BUSY', 'Scan queue is full or shutting down', 503);
+    checkStillApproved(this.database, this.config, project);
     const id = randomUUID();
     this.database.db.transaction(tx => {
+      if (retestOf) {
+        const original = tx.select().from(scans).where(eq(scans.id, retestOf)).get();
+        if (!original || original.projectId !== projectId || original.mode !== 'static' ||
+            !['completed', 'failed', 'cancelled'].includes(original.status) || original.sourceBranch !== sourceBranch ||
+            lab || remote || monitorRunId || original.selectedScanners.length !== selected.length ||
+            !selected.every(scanner => original.selectedScanners.includes(scanner)) || new Set(selected).size !== selected.length)
+          throw new InputError('RETEST_SCOPE', 'Retest requires the same asset, branch and scanner set as a finished static scan.', 409);
+      }
       if (monitorRunId) {
         const monitor = tx.select().from(cveMonitorRuns).where(eq(cveMonitorRuns.id, monitorRunId)).get();
         const schedule = monitor && tx.select().from(cveSchedules).where(eq(cveSchedules.id, monitor.scheduleId)).get();
@@ -79,7 +93,7 @@ export class ScanService {
           throw new InputError('MONITOR_CONSENT', 'Monitoring authorization is no longer valid', 403);
         }
       }
-      tx.insert(scans).values({ id, projectId, mode: lab ?? 'static', status: 'queued', selectedScanners: selected, sourceBranch, labTargetUrl: remote?.url ?? null, labTargetUrls: remote?.crawlUrls ?? null, createdAt: new Date().toISOString() }).run();
+      tx.insert(scans).values({ id, projectId, retestOf: retestOf ?? null, mode: lab ?? 'static', status: 'queued', selectedScanners: selected, sourceBranch, labTargetUrl: remote?.url ?? null, labTargetUrls: remote?.crawlUrls ?? null, createdAt: new Date().toISOString() }).run();
       for (const scannerId of selected) tx.insert(scannerRuns).values({ id: randomUUID(), scanId: id, scannerId, status: 'queued' }).run();
       if (monitorRunId) tx.update(cveMonitorRuns).set({ scanId: id, status: 'queued' }).where(eq(cveMonitorRuns.id, monitorRunId)).run();
       if (!lab) this.gates.bind(id, projectId);
@@ -88,9 +102,9 @@ export class ScanService {
     this.pump();
     return id;
   }
-  private async authorizeRemoteAsset(project: typeof projects.$inferSelect) {
-    if (project.sourceType === 'local') await approvedProject(project.sourceReference, this.config.approvedRoots);
-    else approvedRepository(project.sourceReference, project.defaultBranch ?? '', this.config);
+  private async authorizeRemoteAsset(project: typeof projects.$inferSelect, scope: Config) {
+    if (project.sourceType === 'local') await approvedProject(project.sourceReference, scope.approvedRoots);
+    else approvedRepository(project.sourceReference, project.defaultBranch ?? '', scope);
   }
   async zapSession() {
     const status = await zapSessionStatus(this.config);
@@ -133,8 +147,10 @@ export class ScanService {
       tx.update(scans).set({ status: 'running', startedAt }).where(eq(scans.id, id)).run();
     });
     try {
-      if (scan.labTargetUrl) await this.authorizeRemoteAsset(project);
-      const failed = scan.labTargetUrl ? await this.runScanners(id, '', this.config, signal) : await this.source(project, this.config, scan.sourceBranch, signal, async (root, revision) => {
+      checkStillApproved(this.database, this.config, project);
+      const scope = projectConfig(this.database, this.config, project, scan.sourceBranch ?? undefined);
+      if (scan.labTargetUrl) await this.authorizeRemoteAsset(project, scope);
+      const failed = scan.labTargetUrl ? await this.runScanners(id, '', this.config, signal) : await this.source(project, scope, scan.sourceBranch, signal, async (root, revision) => {
         this.database.db.update(scans).set({ sourceRevision: revision }).where(eq(scans.id, id)).run();
         return this.runScanners(id, root, { ...this.config, approvedRoots: [root] }, signal);
       });

@@ -1,3 +1,4 @@
+import { comparableRuns, hasCompleteChecks } from '../scans/comparison.js';
 import { createHash } from 'node:crypto';
 import { count, desc, eq, sql } from 'drizzle-orm';
 import type { AssetCriticality, BulkWorkflowInput, ComparisonResolution, ComparisonResolveInput, RetestObservation, Vulnerability, VulnerabilityInventory, Workflow, WorkflowInput } from '@appsec/shared';
@@ -12,9 +13,6 @@ import { findingZapDetails } from '../lab/zap-details.js';
 const dependencyScanners = new Set(['npm-audit', 'osv-scanner']);
 type Run = typeof scannerRuns.$inferSelect;
 type ScopeRun = { scan: typeof scans.$inferSelect; run: Run; matches: Map<string, typeof findings.$inferSelect> };
-const complete = (run: Run) => run.status === 'completed' && (run.summary?.exceptions ?? 0) === 0;
-const comparable = (before: Run, after: Run) => complete(before) && complete(after) && before.version !== null && before.version === after.version &&
-  (before.summary?.adapterRevision ?? 1) === (after.summary?.adapterRevision ?? 1);
 const scope = (scan: typeof scans.$inferSelect, scannerId: string) => JSON.stringify([
   scan.projectId, scan.sourceBranch, scan.mode, scannerId, scan.mode === 'static' ? null : scan.id,
 ]);
@@ -45,15 +43,15 @@ function retestHistory(runs: ScopeRun[], fingerprint: string) {
     let observation: RetestObservation['observation'] = 'inconclusive';
     if (finding) {
       observation = 'observed';
-      if (basis && missing && comparable(basis, run)) recurrenceCount++;
+      if (basis && missing && comparableRuns(basis, run)) recurrenceCount++;
       basis = run;
       missing = false;
-    } else if (basis && comparable(basis, run)) {
+    } else if (basis && comparableRuns(basis, run)) {
       observation = 'not_observed';
       missing = true;
     }
     retests.push({ scanId: scan.id, runId: run.id, createdAt: scan.createdAt, revision: scan.sourceRevision, version: run.version,
-      scannerStatus: run.status === 'completed' && !complete(run) ? 'partial' : run.status, observation, findingId: finding?.id ?? null });
+      scannerStatus: run.status === 'completed' && !hasCompleteChecks(run) ? 'partial' : run.status, observation, findingId: finding?.id ?? null });
   }
   return { retests, recurrenceCount };
 }
@@ -88,7 +86,7 @@ export class VulnerabilityService {
       const attempts = scopes.get(key) ?? [];
       attempts.push(scoped);
       scopes.set(key, attempts);
-      if (complete(run)) successful.set(key, scoped);
+      if (hasCompleteChecks(run)) successful.set(key, scoped);
       if (run.status !== 'completed') continue;
       for (const finding of matches.values()) {
         const id = identity(key, finding.fingerprint);
@@ -125,7 +123,7 @@ export class VulnerabilityService {
       const { scan, run } = attempts.at(-1)!;
       if (scan.mode !== 'static' || !dependencyScanners.has(run.scannerId)) return [];
       return [{ projectId: scan.projectId, branch: scan.sourceBranch, scannerId: run.scannerId, scanId: scan.id,
-        attemptedAt: scan.createdAt, status: run.status === 'completed' && !complete(run) ? 'partial' : run.status,
+        attemptedAt: scan.createdAt, status: run.status === 'completed' && !hasCompleteChecks(run) ? 'partial' : run.status,
         successfulScanId: successful.get(key)?.scan.id ?? null, successfulAt: successful.get(key)?.scan.createdAt ?? null }];
     });
     const inventory: VulnerabilityInventory = { findings: [...observed.values()].map(({ item }) => item).sort((a, b) => b.lastSeen.localeCompare(a.lastSeen)), coverage, assetRisks: risks };
@@ -146,7 +144,7 @@ export class VulnerabilityService {
     };
   }
 
-  private save(item: Vulnerability, input: WorkflowInput) {
+  private save(item: Vulnerability, input: WorkflowInput, verification?: typeof vulnerabilityWorkflowEvents.$inferInsert['verification']) {
     const db = this.database.db;
     const previous = item.workflow;
     if (input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== previous.updatedAt) throw new InputError('WORKFLOW_CONFLICT', 'Workflow changed. Refresh and retry.', 409);
@@ -161,7 +159,7 @@ export class VulnerabilityService {
     const workflow = { ...fields, updatedAt };
     db.insert(vulnerabilityWorkflows).values({ id: item.id, projectId: item.projectId, ...workflow })
       .onConflictDoUpdate({ target: vulnerabilityWorkflows.id, set: workflow }).run();
-    db.insert(vulnerabilityWorkflowEvents).values({ vulnerabilityId: item.id, previous, current: workflow, reason, createdAt: updatedAt }).run();
+    db.insert(vulnerabilityWorkflowEvents).values({ verification, vulnerabilityId: item.id, previous, current: workflow, reason, createdAt: updatedAt }).run();
     return workflow;
   }
 
@@ -207,7 +205,10 @@ export class VulnerabilityService {
       return { findingId: finding.findingId, vulnerabilityId, status: item?.workflow.status ?? null,
         updatedAt: item?.workflow.updatedAt ?? null, eligible: reason === null, reason };
     });
-    return { previousScanId: comparison.previousScanId, entries, items };
+    return { previousScanId: comparison.previousScanId, entries, items, verification: {
+      baselineId: comparison.previousScanId, retestId: scanId,
+      baselineRevision: comparison.previousRevision, retestRevision: comparison.currentRevision,
+    } };
   }
 
   comparisonResolution(scanId: string, baselineScanId?: string): ComparisonResolution {
@@ -220,7 +221,7 @@ export class VulnerabilityService {
   resolveComparison(scanId: string, input: ComparisonResolveInput): ComparisonResolution {
     return this.database.db.transaction(() => {
       // Recalculate both the comparison and the latest vulnerability observations inside the write transaction.
-      const { previousScanId, entries, items } = this.comparisonResolutionState(scanId, input.previousScanId);
+      const { previousScanId, entries, items, verification } = this.comparisonResolutionState(scanId, input.previousScanId);
       const byFindingId = new Map(entries.map(entry => [entry.findingId, entry]));
       const updates = input.targets.map(target => {
         const entry = byFindingId.get(target.findingId);
@@ -231,7 +232,7 @@ export class VulnerabilityService {
       });
       for (const { entry, item, expectedUpdatedAt } of updates) {
         const workflow = this.save(item, { ...item.workflow, status: 'resolved', expectedUpdatedAt,
-          reason: `Confirmed from comparable retest ${scanId} against ${previousScanId}` });
+          reason: `Confirmed from comparable retest ${scanId} against ${previousScanId}` }, verification);
         entry.status = workflow.status;
         entry.updatedAt = workflow.updatedAt;
         entry.eligible = false;

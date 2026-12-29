@@ -15,6 +15,11 @@ export type AiAssessment = z.infer<typeof aiAssessmentSchema>;
 export const aiDraftSchema = z.object({ scanId: z.uuid(), findingId: z.uuid(), provider: aiProviderSchema, useMemory: z.boolean().default(false) }).strict();
 export const aiApprovalSchema = z.object({ approved: z.literal(true), cloudConsent: z.boolean().default(false), paidConsent: z.boolean().default(false) }).strict();
 export const aiToolApprovalSchema = z.object({ approved: z.literal(true), tool: aiToolSchema }).strict();
+export const pairRequestSchema = z.object({ labelId: z.uuid() }).strict();
+export const experimentSchema = z.object({
+  pairId: z.uuid(), labelId: z.uuid(), side: z.enum(['baseline','memory']), cutoff: z.string(), signature: z.string(),
+});
+export type AiExperiment = z.infer<typeof experimentSchema>;
 export const aiActionSchema = z.object({
   id: z.string(), scanId: z.string(), findingId: z.string(), provider: aiProviderSchema,
   model: z.string(), status: z.enum(['pending', 'running', 'completed', 'failed', 'rejected']),
@@ -23,6 +28,7 @@ export const aiActionSchema = z.object({
   estimatedInputTokens: z.number(), maxOutputTokens: z.number(), reservedCostMicros: z.number(),
   inputTokens: z.number().nullable(), outputTokens: z.number().nullable(), estimatedCostMicros: z.number().nullable(),
   createdAt: z.string(), approvedAt: z.string().nullable(), finishedAt: z.string().nullable(),
+  experiment: experimentSchema.nullish(),
   memoryEntryIds: z.array(z.string()).default([]),
 });
 export type AiAction = z.infer<typeof aiActionSchema>;
