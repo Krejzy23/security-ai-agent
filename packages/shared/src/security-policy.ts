@@ -44,3 +44,21 @@ export type ScanGate = z.infer<typeof scanGateSchema>;
 export type GateOutcome = z.infer<typeof gateOutcomeSchema>;
 
 export const policyHistorySchema = z.object({ current: securityPolicySchema.nullable(), versions: z.array(securityPolicySchema), total: z.number().int().nonnegative() });
+
+export const gateHistoryFilterSchema = z.object({
+  projectId: z.uuid().optional(),
+  origin: z.enum(['manual','automatic']).optional(),
+  outcome: gateOutcomeSchema.optional(),
+}).strict();
+export type GateHistoryFilter = z.infer<typeof gateHistoryFilterSchema>;
+export const gateOverviewSchema = z.array(z.object({
+  projectId:z.uuid(),
+  policy:securityPolicySchema.nullable(),
+  scan:z.object({id:z.uuid(),createdAt:z.string(),status:z.string(),revision:z.string().nullable()}).nullable(),
+  state:z.enum(['no_scan','disabled','missing_policy','pending','outdated','unevaluated',...gateOutcomes]),
+  ci:z.object({importedAt:z.string(),outcome:gateOutcomeSchema,version:z.number(),revision:z.string(),current:z.boolean()}).nullable(),
+}));
+export type GateOverview = z.infer<typeof gateOverviewSchema>;
+export const policyPreviewSchema = z.object({
+  recorded: z.object({version:z.number().int().positive(),outcome:gateOutcomeSchema}).nullable(),
+  scanId:z.uuid(),createdAt:z.string(),result:gateResultSchema});

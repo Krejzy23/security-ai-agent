@@ -1,3 +1,4 @@
+import { ActionsStatus, AttemptCheck } from "./ActionsStatus";
 import { useEffect, useState } from "react";
 import { Download, ExternalLink, GitBranch, Upload } from "lucide-react";
 import {
@@ -39,11 +40,13 @@ function downloadWorkflow(result: Export) {
 }
 
 function WorkflowEditor({
+  onGenerated,
   project,
   policy,
   navigate,
 }: {
   project: Project;
+  onGenerated: (input?:CiWorkflowInput)=>void;
   policy: SecurityPolicy | null;
   navigate: Navigate;
 }) {
@@ -60,6 +63,7 @@ function WorkflowEditor({
   const [networkConsent, setNetworkConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [copied,setCopied]=useState(false);
   const [result, setResult] = useState<Export>();
   const incompatible =
     policy?.config.findingScope === "new" ||
@@ -80,6 +84,8 @@ function WorkflowEditor({
     ) &&
     (!policy.config.blockSecrets || scanners.includes("gitleaks"));
   const change = () => {
+    onGenerated();
+    setCopied(false);
     setResult(undefined);
     setError("");
   };
@@ -88,8 +94,11 @@ function WorkflowEditor({
     setBusy(true);
     setError("");
     setResult(undefined);
+    onGenerated();
+    setCopied(false);
     try {
       setResult(await githubActionsApi.workflow(project.id, input.data));
+      onGenerated(input.data);
     } catch (error) {
       setError(
         error instanceof Error ? error.message : "Workflow generation failed",
@@ -271,6 +280,18 @@ function WorkflowEditor({
                   <Download size={16} /> Download YAML
                 </button>
               </div>
+              <div className="flex flex-wrap gap-2">
+                <button className={secondary} onClick={()=>{
+                  void Promise.resolve().then(()=>navigator.clipboard.writeText(result.yaml))
+                    .then(()=>setCopied(true))
+                    .catch(()=>setError("Clipboard unavailable. Use Download YAML."));
+                }}>{copied ? "Copied" : "Copy YAML"}</button>
+                <a className={secondary} target="_blank" rel="noopener noreferrer"
+                  href={`https://github.com/${project.sourceReference}/new/${project.defaultBranch?.split("/").map(encodeURIComponent).join("/")}?filename=.github%2Fworkflows%2Fappsec-security.yml`}>
+                  Open GitHub editor <ExternalLink size={14}/>
+                </a>
+              </div>
+              <p className="text-xs text-amber-300">Review the file before committing it on GitHub. A push may start CI and consume runner minutes. No automatic publication.</p>
               <pre className="max-h-80 overflow-auto rounded-lg border border-slate-700 bg-slate-950 p-4 text-xs leading-relaxed text-slate-300 whitespace-pre">
                 {result.yaml}
               </pre>
@@ -299,7 +320,7 @@ function WorkflowEditor({
   );
 }
 
-function PipelineHistory({ project }: { project: Project }) {
+function PipelineHistory({ project, currentId, onImported }: { project: Project; currentId?:string; onImported:()=>void }) {
   const [history, setHistory] = useState<History>();
   const [offset, setOffset] = useState(0);
   const [revision, setRevision] = useState(0);
@@ -328,6 +349,7 @@ function PipelineHistory({ project }: { project: Project }) {
       const parsed = ciResultSchema.safeParse(JSON.parse(await file.text()));
       if (!parsed.success) throw new Error("Invalid AppSec CI summary");
       await githubActionsApi.importResult(project.id, parsed.data);
+      onImported();
       setOffset(0);
       setRevision((value) => value + 1);
     } catch (error) {
@@ -385,6 +407,9 @@ function PipelineHistory({ project }: { project: Project }) {
                     {record.result.revision.slice(0, 12)}
                   </span>
                   <span>Policy v{record.result.policyVersion}</span>
+                  <span className={record.result.policyId===currentId ? "text-teal-300" : "text-amber-300"}>
+                    {record.result.policyId===currentId ? "Current rules" : "Different or inactive policy"}
+                  </span>
                   <span className="text-xs text-amber-300">
                     Imported · unverified
                   </span>
@@ -401,6 +426,7 @@ function PipelineHistory({ project }: { project: Project }) {
                 <p className="break-all font-mono">
                   Engine {record.result.engineCommit}
                 </p>
+                <AttemptCheck project={project} id={record.id}/>
                 {record.result.scanners.map((scanner) => (
                   <p key={scanner.id}>
                     {scanner.id} · {scanner.version ?? "unknown"} ·{" "}
@@ -450,6 +476,8 @@ function ProjectIntegration({
   project: Project;
   navigate: Navigate;
 }) {
+  const [expected,setExpected]=useState<CiWorkflowInput>();
+  const [importRevision,setImportRevision]=useState(0);
   const [policy, setPolicy] = useState<SecurityPolicy | null>();
   const [error, setError] = useState("");
   useEffect(() => {
@@ -472,9 +500,10 @@ function ProjectIntegration({
       {policy === undefined ? (
         <Loading />
       ) : (
-        <WorkflowEditor project={project} policy={policy} navigate={navigate} />
+        <WorkflowEditor onGenerated={setExpected} project={project} policy={policy} navigate={navigate} />
       )}
-      <PipelineHistory project={project} />
+      <ActionsStatus key={project.id+":"+importRevision} project={project} expected={expected}/>
+      {policy !== undefined && <PipelineHistory onImported={()=>setImportRevision(n=>n+1)} project={project} currentId={policy?.enabled ? policy.id : undefined} />}
     </>
   );
 }

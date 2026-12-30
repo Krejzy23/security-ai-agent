@@ -113,6 +113,34 @@
       "when": 1798536643468,
       "tag": "0015_lame_tombstone",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1798538264759,
+      "tag": "0016_square_hammerhead",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1798543931191,
+      "tag": "0017_flowery_the_professor",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1798563510443,
+      "tag": "0018_fair_black_tom",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1798620225738,
+      "tag": "0019_previous_sasquatch",
+      "breakpoints": true
     }
   ]
 }

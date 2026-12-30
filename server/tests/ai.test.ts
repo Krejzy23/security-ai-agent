@@ -5,6 +5,8 @@ import type { AppDatabase } from '../src/db/client.js';
 import { applyMigrations } from '../src/db/migration.js';
 import { aiActions, findings, projects, scannerRuns, scans } from '../src/db/schema/index.js';
 import { parseConfig } from '../src/config/index.js';
+import { composeSummary, summaryChoices } from '../src/modules/reports/summary.js';
+import { ReportService } from '../src/modules/reports/service.js';
 import { AiService } from '../src/modules/ai/service.js';
 import { createProvider, getProviderSettings, ollamaAvailability } from '../src/modules/ai/providers.js';
 import type { AiProvider } from '../src/modules/ai/providers.js';
@@ -60,6 +62,42 @@ describe('approved AI workflow', () => {
     service = new AiService(database, config, { generate });
   });
   afterEach(async () => { await service.shutdown(); database.close(); });
+
+  it('keeps incomplete coverage and urgent flags visible across all generated variants', () => {
+    const report = new ReportService(database, config).build(scanId);
+    report.complete=false;
+    const choices=summaryChoices(report,{kind:'technical',privacy:'anonymous',comparison:false,priorities:false,locations:false});
+    expect(choices.overview!.every(sentence=>/critical/i.test(sentence))).toBe(true);
+    expect(choices.scope!.every(sentence=>/incomplete/i.test(sentence))).toBe(true);
+    expect(choices.action!.some(sentence=>/dependency/.test(sentence))).toBe(true);
+    report.findings[0]!.reviewStatus='false_positive';
+    report.counts.review.false_positive=1;
+    const dismissed=summaryChoices(report,{kind:'executive',privacy:'anonymous',comparison:false,priorities:false,locations:false});
+    expect(dismissed.overview!.every(sentence=>sentence.includes('false positives'))).toBe(true);
+    expect(dismissed.action!.join(' ')).not.toContain('critical');
+  });
+
+  it('composes anonymous commentary from aggregates only and charges the local budget', async () => {
+    const report = new ReportService(database, config).build(scanId);
+    for (const kind of ['executive','technical'] as const) {
+      const options = {kind, privacy:'anonymous' as const, comparison:false, priorities:false, locations:false};
+      const choices = summaryChoices(report, options);
+      const selected = Object.fromEntries(Object.entries(choices).map(([field, variants]) => [field, variants[0]]));
+      providerSpy.mockResolvedValueOnce({...fakeResult, text:JSON.stringify(selected)});
+      const result = await composeSummary(service, report, options, new AbortController().signal);
+      expect(result.map(item=>item.selected)).toEqual(Object.values(selected));
+      const call=providerSpy.mock.calls.at(-1)!;
+      expect(call[0].id).toBe('ollama');
+      expect(JSON.stringify([call[1],call[4]])).not.toMatch(/SYNTHETIC|private|ignore previous|lodash|CVE-|source.js|fixture/i);
+      expect(call[1]).not.toContain(scanId);
+      providerSpy.mockResolvedValueOnce({...fakeResult, text:JSON.stringify({...selected, overview:'SYNTHETIC_SECRET'})});
+      await expect(composeSummary(service, report, options, new AbortController().signal,[0,0,0])).rejects.toThrow('invalid summary');
+      expect(providerSpy.mock.calls.at(-1)![4]?.properties.overview?.enum).not.toContain(selected.overview);
+    }
+    expect(service.usage(scanId).scan[0]?.chargedTokens).toBe(1000);
+    expect(service.usage(scanId).today[0]?.chargedTokens).toBe(1000);
+    expect(service.list(scanId)).toHaveLength(0);
+  });
 
   it('is disabled by default and creates only sanitized, scoped metadata without calling the provider', async () => {
     const disabled = new AiService(database, parseConfig({}), { generate });

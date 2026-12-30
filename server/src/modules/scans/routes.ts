@@ -1,4 +1,6 @@
-import { Router } from 'express';
+import { inventoryHistory, readInventory, cyclonedx } from '../projects/dependencies.js';
+import { Router, json } from 'express';
+import { networkRoutes } from '../lab/network.js';
 import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { z } from 'zod';
@@ -10,7 +12,7 @@ import { approvedProject, InputError } from '../projects/source.js';
 import { approvedRepository } from '../projects/github.js';
 import { scannerRegistry } from '../scanners/registry.js';
 import type { ScanService } from './service.js';
-import { assetReviewSchema, registerProjectSchema, startScanSchema, workflowInputSchema, bulkWorkflowSchema, vulnerabilityIdSchema, assetCriticalitySchema, cveScheduleInputSchema, securityPolicyInputSchema, ciWorkflowInputSchema, ciResultSchema, comparisonResolveInputSchema } from '@appsec/shared';
+import { pdfOptionsSchema, gateHistoryFilterSchema, securityPolicyConfigSchema, assetReviewSchema, registerProjectSchema, startScanSchema, workflowInputSchema, bulkWorkflowSchema, vulnerabilityIdSchema, assetCriticalitySchema, cveScheduleInputSchema, securityPolicyInputSchema, ciWorkflowInputSchema, ciResultSchema, comparisonResolveInputSchema } from '@appsec/shared';
 import { aiRoutes } from '../ai/routes.js';
 import { AiService } from '../ai/service.js';
 import { memoryRoutes } from '../memory/routes.js';
@@ -18,9 +20,13 @@ import { MemoryService } from '../memory/service.js';
 import { VulnerabilityService } from '../vulnerabilities/service.js';
 import { CveMonitorService } from '../cve-monitor/service.js';
 import { SecurityPolicyService } from '../security-policies/service.js';
+import { checkAttempt, inspectActions } from '../github-actions/inspect.js';
+import { ciAttemptInputSchema, ciInspectionInputSchema } from '@appsec/shared';
 import { CiHistory } from '../github-actions/history.js';
 import { exportWorkflow } from '../github-actions/workflow.js';
 import { projectTrend } from '../reports/trend.js';
+import { composeSummary } from '../reports/summary.js';
+import { preparePdf } from '../reports/pdf.js';
 import { ReportService, renderMarkdown } from '../reports/service.js';
 
 export function auditRoutes(config: Config, database: AppDatabase, service: ScanService, ai = new AiService(database, config), monitor = new CveMonitorService(database, config, service)) {
@@ -44,6 +50,7 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
     }
     next();
   });
+  router.use('/projects/:projectId/network', json({limit:'384kb',inflate:false}), networkRoutes(database,config));
   router.get('/projects', (_req, res) => { res.json({ data: database.db.select().from(projects).all().map(project => {
       const target = project.sourceType === 'local' ? config.lab.targets.find(item => item.projectRoot === project.sourceReference) : undefined;
       return { ...project, approval: approval(database, config, project), ...(target ? { lab: { zapUrl: target.zapUrl, zapCrawlUrls: target.zapCrawlUrls, zapActiveUrl: target.zapActiveUrl, artifact: target.artifact, dynamicAndroid: target.dynamicAndroid, expo: target.expo } } : {}) };
@@ -81,6 +88,17 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
     for (const job of jobs) service.cancel(job.id);
     for (const schedule of schedules) monitor.pause(schedule.id);
     res.json({ data: { revoked: true } });
+  });
+  router.get('/projects/:id/dependencies', (req,res) => {
+    res.json({data:inventoryHistory(database,z.uuid().parse(req.params.id),config)});
+  });
+  router.get('/projects/:id/dependencies/:scanId', (req,res) => {
+    const snapshot = readInventory(database,z.uuid().parse(req.params.id),z.uuid().parse(req.params.scanId));
+    if (req.query.format==='cyclonedx') {
+      res.attachment('sbom-'+snapshot.scanId+'.cdx.json').json(cyclonedx(snapshot));
+      return;
+    }
+    res.json({data:snapshot});
   });
   router.get('/projects/:id/trend', (req, res) => { res.json({ data: projectTrend(database, z.uuid().parse(req.params.id)) }); });
   router.post('/projects', async (req, res) => {
@@ -126,7 +144,7 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   router.post('/cve-monitor/schedules/:id/pause', (req, res) => { z.object({}).strict().parse(req.body); res.json({ data: monitor.pause(z.uuid().parse(req.params.id)) }); });
   router.post('/cve-monitor/alerts/:id/read', (req, res) => { z.object({}).strict().parse(req.body); res.json({ data: monitor.markRead(z.uuid().parse(req.params.id)) }); });
   const vulnerabilities = new VulnerabilityService(database, config);
-  router.get('/vulnerabilities', (_req, res) => { res.json({ data: vulnerabilities.inventory() }); });
+  router.get('/vulnerabilities', (req, res) => { res.json({ data: vulnerabilities.inventory(req.query.plan === 'npm') }); });
   router.post('/vulnerabilities/bulk', (req, res) => { res.json({ data: vulnerabilities.bulkUpdate(bulkWorkflowSchema.parse(req.body)) }); });
   router.put('/vulnerabilities/assets/:projectId', (req, res) => {
     const input = z.object({ criticality: assetCriticalitySchema }).strict().parse(req.body);
@@ -147,6 +165,14 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   router.post('/security-policies/:projectId', (req, res) => {
     res.status(201).json({ data: policies.savePolicy(z.uuid().parse(req.params.projectId), securityPolicyInputSchema.parse(req.body)) });
   });
+  router.post('/github-actions/:projectId/check-attempt', async (req,res)=>{
+    const data=await checkAttempt(database,config,z.uuid().parse(req.params.projectId),ciAttemptInputSchema.parse(req.body));
+    res.json({data});
+  });
+  router.post('/github-actions/:projectId/inspect', async (req,res)=>{
+    const data=await inspectActions(database,config,z.uuid().parse(req.params.projectId),ciInspectionInputSchema.parse(req.body));
+    res.json({data});
+  });
   router.post('/github-actions/:projectId/workflow', (req, res) => {
     res.json({ data: exportWorkflow(database, config, z.uuid().parse(req.params.projectId), ciWorkflowInputSchema.parse(req.body)) });
   });
@@ -158,9 +184,17 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   router.post('/github-actions/:projectId/history', (req, res) => {
     res.status(201).json({ data: ciHistory.import(z.uuid().parse(req.params.projectId), ciResultSchema.parse(req.body)) });
   });
+  router.get('/security-gates/overview', (_req, res) => {
+    res.json({ data: policies.overview() });
+  });
+  router.post('/security-policies/:projectId/preview', (req, res) => {
+    const input = z.object({ config: securityPolicyConfigSchema }).strict().parse(req.body);
+    res.json({ data: policies.preview(z.uuid().parse(req.params.projectId), input.config) });
+  });
   router.get('/security-gates', (req, res) => {
     const offset = z.coerce.number().int().min(0).max(1000000).default(0).parse(req.query.offset);
-    res.json({ data: policies.history(offset) });
+    const filter = gateHistoryFilterSchema.parse({ projectId: req.query.projectId, outcome: req.query.outcome, origin: req.query.origin });
+    res.json({ data: policies.history(offset, filter) });
   });
   router.get('/security-gates/scans/:id', (req, res) => { res.json({ data: policies.gate(z.uuid().parse(req.params.id)) }); });
   router.post('/security-gates/scans/:id/evaluate', (req, res) => {
@@ -177,6 +211,24 @@ export function auditRoutes(config: Config, database: AppDatabase, service: Scan
   router.get('/scans/:id/report/comparison-options', (req, res) => { res.json({ data: reports.comparisonScanOptions(z.uuid().parse(req.params.id)) }); });
   router.get('/scans/:id/report/resolution', (req, res) => { res.json({ data: vulnerabilities.comparisonResolution(z.uuid().parse(req.params.id), z.uuid().optional().parse(req.query.baseline)) }); });
   router.post('/scans/:id/report/resolution', (req, res) => { res.json({ data: vulnerabilities.resolveComparison(z.uuid().parse(req.params.id), comparisonResolveInputSchema.parse(req.body)) }); });
+  router.post('/scans/:id/report/pdf-summary', async (req, res) => {
+    const input = z.object({
+      options: pdfOptionsSchema, baselineId: z.uuid().optional(), approved: z.literal(true),
+      previous: z.array(z.number().int().min(0).max(7)).max(4).optional(),
+    }).strict().parse(req.body);
+    const id = z.uuid().parse(req.params.id);
+    const report = reports.build(id, input.baselineId);
+    const document = preparePdf(database, reports, vulnerabilities, id, input.options, input.baselineId, report);
+    const controller = new AbortController();
+    res.once('close', () => controller.abort());
+    const sentences = await composeSummary(ai, report, input.options, controller.signal, input.previous);
+    if (!controller.signal.aborted) res.json({ data: { document, sentences } });
+  });
+  router.post('/scans/:id/report/pdf', (req, res) => {
+    const input = z.object({ options: pdfOptionsSchema, baselineId: z.uuid().optional() }).strict().parse(req.body);
+    const id = z.uuid().parse(req.params.id);
+    res.json({ data: preparePdf(database, reports, vulnerabilities, id, input.options, input.baselineId) });
+  });
   router.get('/scans/:id/report/export', (req, res) => {
     const id = z.uuid().parse(req.params.id);
     const format = z.enum(['json', 'markdown']).parse(req.query.format);

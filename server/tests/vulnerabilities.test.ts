@@ -35,6 +35,28 @@ function scan({ observed = true, status = 'completed', branch = null, version = 
   if (observed) db.db.insert(findings).values({ id: randomUUID(), scannerRunId: runId, fingerprint: 'stable', ruleId: 'fixture', category: 'sca', severity: 'high', title: 'Vulnerability synthetic-server-key', description: 'fixture', identifiers: ['CVE-2025-12345', 'not-a-CVE'], redactedEvidence: 'synthetic-evidence', packageName: 'fixture', packageVersion: '1.0.0' }).run();
   return scanId;
 }
+describe('npm fix plan',()=>{
+  it('compares by branch and advisory across version changes and preserves uncertainty',()=>{
+    const options={scanner:'npm-audit'};
+    const baseline=scan(options);
+    const change=(version:string)=>db.db.update(findings).set({
+      fingerprint:version,packageVersion:version,ruleId:'npm:1234',relativePath:'node_modules/fixture',
+    }).where(eq(findings.fingerprint,'stable')).run();
+    change('1.0.0');
+    const retest=scan(options);
+    change('1.0.1');
+    scan({...options,observed:false,branch:'unrelated'});
+    const original=()=>vulnerabilityInventorySchema.parse(service.inventory(true)).fixSnapshots.find(s=>s.scanId===baseline);
+    expect(original()).toMatchObject({latestScanId:retest,entries:[{version:'1.0.0',observation:'observed',fix:null}]});
+    scan({...options,observed:false,exceptions:1});
+    expect(original()?.entries[0]?.observation).toBe('inconclusive');
+    scan({...options,observed:false});
+    expect(original()?.entries[0]?.observation).toBe('not_observed');
+    scan({...options,status:'failed',observed:false});
+    expect(original()?.entries[0]?.observation).toBe('inconclusive');
+    expect(service.inventory().fixSnapshots).toEqual([]);
+  });
+});
 describe('vulnerability lifecycle and CVE coverage', () => {
   it('refuses closure on partial coverage and on a retest whose original evidence was removed', () => {
     const baseline = scan();
@@ -221,10 +243,11 @@ describe('vulnerability lifecycle and CVE coverage', () => {
     scan({ branch: 'other', observed: false });
     const updated = service.inventory().findings.find(row => row.id === item.id);
     expect(updated).toMatchObject({ recurrenceCount: 1, observation: 'observed', workflow: { status: 'resolved' } });
+    expect(updated?.lastReturn).toMatchObject({ absentId: absent, returnedId: appeared });
     const retests = service.detail(item.id).retests;
     expect(retests.map(row => [row.scanId, row.observation])).toEqual([[appeared, 'observed'], [failed, 'inconclusive'], [absent, 'not_observed'], [initial, 'observed']]);
     new ScanService(db, config).remove(absent);
-    expect(service.inventory().findings.find(row => row.id === item.id)?.recurrenceCount).toBe(0);
+    expect(service.inventory().findings.find(row => row.id === item.id)).toMatchObject({ recurrenceCount: 0, lastReturn: null });
     expect(service.detail(item.id).historyTotal).toBe(1);
   });
   it('uses reported CVSS and asset criticality only as suggestions', () => {

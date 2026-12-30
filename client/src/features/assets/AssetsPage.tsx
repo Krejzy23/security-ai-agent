@@ -1,3 +1,4 @@
+import { Dependencies } from "./Dependencies";
 import { useEffect, useState } from "react";
 import { ArrowRight, FolderOpen, GitFork, Plus, Search } from "lucide-react";
 import { auditApi } from "../../lib/audit";
@@ -12,14 +13,19 @@ import {
 } from "../../components/ui";
 
 export function AssetsPage({
+  onOpen, onPlan,
   projects,
   onRegistered,
   onScan,
 }: {
+  onOpen: (scanId: string, findingId: string) => void;
+  onPlan: (projectId: string) => void;
   projects: Project[];
   onRegistered: () => void;
   onScan: (projectId: string) => void;
 }) {
+  const [assetId, setAssetId] = useState("");
+  const activeAsset = projects.find(project => project.id === assetId);
   const [formOpen, setFormOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [source, setSource] = useState<"local" | "github">("local");
@@ -93,6 +99,10 @@ export function AssetsPage({
           </div>
         ))}
       </div>
+      {activeAsset && (
+        <Dependencies key={assetId} project={activeAsset} onOpen={onOpen} onPlan={onPlan}
+          onClose={()=>setAssetId("")} onScan={onScan}/>
+      )}
       <Panel
         title="Assets"
         description={enabled ? "Review each target before granting access. Revoking preserves scan history." : "Server allowlists apply. Set APPSEC_ASSET_APPROVALS=true in .env and restart to enable browser approvals."}
@@ -321,6 +331,10 @@ export function AssetsPage({
                         project.approval === "browser" ? "Browser" : "Inactive"}
                     </td>
                     <td>
+                      <button className={secondary} onClick={()=>{
+                        setAssetId(project.id);
+                        requestAnimationFrame(()=>document.getElementById("asset-dependencies")?.scrollIntoView({block:"start"}));
+                      }}>Dependencies</button>
                       {project.approval !== "revoked" && <button
                         className={secondary}
                         onClick={() => onScan(project.id)}

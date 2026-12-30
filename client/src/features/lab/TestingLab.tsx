@@ -1,3 +1,4 @@
+import { NetworkPanel } from "./NetworkPanel";
 import { useEffect, useState } from "react";
 import {
   FlaskConical,
@@ -72,7 +73,20 @@ const modes = [
   },
 ] as const;
 
-export function TestingLab({
+export function TestingLab(props: Parameters<typeof LabScanners>[0]) {
+  const [network,setNetwork]=useState(false);
+  return (
+    <div className="space-y-5">
+      <div role="group" aria-label="Testing Lab view" className="flex flex-wrap gap-2">
+        <button className={network?secondary:primary} aria-pressed={!network} onClick={()=>setNetwork(false)}>Lab scanners</button>
+        <button className={network?primary:secondary} aria-pressed={network} onClick={()=>setNetwork(true)}><Network size={16}/>Network</button>
+      </div>
+      {network ? <NetworkPanel projects={props.projects}/> : <LabScanners {...props}/>}
+    </div>
+  );
+}
+
+function LabScanners({
   projects,
   scanners,
   onStart,

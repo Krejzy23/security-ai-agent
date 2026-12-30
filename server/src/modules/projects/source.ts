@@ -51,6 +51,7 @@ const dependencySpec = z.string().max(200).refine(value => {
 }, 'Unsupported registry dependency specification');
 const dependencyMap = z.record(packageName, dependencySpec);
 const packageEntry = z.object({
+  license: z.unknown().optional(),
   name: packageName.optional(), version: packageVersion.optional(),
   dependencies: dependencyMap.optional(), devDependencies: dependencyMap.optional(),
   optionalDependencies: dependencyMap.optional(), peerDependencies: dependencyMap.optional(),
@@ -73,6 +74,7 @@ export async function projectSnapshot(root: string, roots: string[]) {
       if (Object.keys(actual).length !== Object.keys(locked).length || Object.entries(actual).some(([name, version]) => locked[name] !== version)) throw new Error();
     }
     const packages: Record<string, Omit<z.infer<typeof packageEntry>, 'resolved'>> = Object.create(null);
+    const licenses = new Map<string, string | null>();
     packages[''] = { name: 'audit-target', version: '1.0.0', ...manifest };
     for (const [location, entry] of Object.entries(lock.packages)) {
       if (!location) continue;
@@ -82,11 +84,12 @@ export async function projectSnapshot(root: string, roots: string[]) {
         const url = new URL(entry.resolved);
         if (url.protocol !== 'https:' || url.host !== 'registry.npmjs.org' || url.username || url.password || url.search || url.hash) throw new Error();
       }
-      const { resolved: _resolved, ...safe } = entry;
+      const { resolved: _resolved, license, ...safe } = entry;
+      if (license != null) licenses.set(location, typeof license === 'string' && license.length <= 80 ? license.trim() : null);
       void _resolved;
       packages[location] = safe;
     }
-    return { manifest: { name: 'audit-target', version: '1.0.0', private: true, ...manifest }, lock: { name: 'audit-target', version: '1.0.0', lockfileVersion: 3, packages } };
+    return { licenses, manifest: { name: 'audit-target', version: '1.0.0', private: true, ...manifest }, lock: { name: 'audit-target', version: '1.0.0', lockfileVersion: 3, packages } };
   } catch {
     throw new InputError('UNSUPPORTED_PROJECT', 'A synchronized npm lockfile v2/v3 with registry dependencies and regular files is required');
   }

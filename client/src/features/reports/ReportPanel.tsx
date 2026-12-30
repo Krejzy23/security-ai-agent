@@ -1,3 +1,4 @@
+import { PdfExport } from "./PdfExport";
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Download, FileText } from "lucide-react";
 import {
@@ -97,6 +98,8 @@ export function ReportPanel({
         }
         action={
           <div className="flex flex-wrap gap-2">
+            {summary && <PdfExport key={[scanId,baselineScanId,revision].join(":")} scanId={scanId}
+              baseline={baselineScanId} comparable={!!summary.comparison} />}
             <button
               className={secondary}
               disabled={!summary || busy}

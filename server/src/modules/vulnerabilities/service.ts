@@ -1,7 +1,7 @@
 import { comparableRuns, hasCompleteChecks } from '../scans/comparison.js';
 import { createHash } from 'node:crypto';
 import { count, desc, eq, sql } from 'drizzle-orm';
-import type { AssetCriticality, BulkWorkflowInput, ComparisonResolution, ComparisonResolveInput, RetestObservation, Vulnerability, VulnerabilityInventory, Workflow, WorkflowInput } from '@appsec/shared';
+import type { FixSnapshot, AssetCriticality, BulkWorkflowInput, ComparisonResolution, ComparisonResolveInput, RetestObservation, Vulnerability, VulnerabilityInventory, Workflow, WorkflowInput } from '@appsec/shared';
 import type { AppDatabase } from '../../db/client.js';
 import type { Config } from '../../config/index.js';
 import { assetRisks, findings, projects, scans, scannerRuns, vulnerabilityWorkflowEvents, vulnerabilityWorkflows } from '../../db/schema/index.js';
@@ -13,10 +13,10 @@ import { findingZapDetails } from '../lab/zap-details.js';
 const dependencyScanners = new Set(['npm-audit', 'osv-scanner']);
 type Run = typeof scannerRuns.$inferSelect;
 type ScopeRun = { scan: typeof scans.$inferSelect; run: Run; matches: Map<string, typeof findings.$inferSelect> };
-const scope = (scan: typeof scans.$inferSelect, scannerId: string) => JSON.stringify([
+export const vulnerabilityScope = (scan: typeof scans.$inferSelect, scannerId: string) => JSON.stringify([
   scan.projectId, scan.sourceBranch, scan.mode, scannerId, scan.mode === 'static' ? null : scan.id,
 ]);
-const identity = (key: string, fingerprint: string) => createHash('sha256').update(JSON.stringify([key, fingerprint])).digest('hex');
+export const vulnerabilityIdentity = (key: string, fingerprint: string) => createHash('sha256').update(JSON.stringify([key, fingerprint])).digest('hex');
 const defaultWorkflow: Workflow = { status: 'open', priority: 'unset', assignee: '', note: '', dueDate: null, updatedAt: null };
 function workflowOf(saved: typeof vulnerabilityWorkflows.$inferSelect | undefined): Workflow {
   return saved ? { status: saved.status, priority: saved.priority, assignee: saved.assignee, note: saved.note, dueDate: saved.dueDate, updatedAt: saved.updatedAt } : { ...defaultWorkflow };
@@ -35,7 +35,8 @@ function recommendation(severity: string, score: number | null, criticality: Ass
 function retestHistory(runs: ScopeRun[], fingerprint: string) {
   const retests: RetestObservation[] = [];
   let basis: Run | undefined;
-  let missing = false;
+  let missing: ScopeRun['scan'] | undefined;
+  let lastReturn: Vulnerability['lastReturn'] = null;
   let recurrenceCount = 0;
   for (const { scan, run, matches } of runs) {
     const finding = run.status === 'completed' ? matches.get(fingerprint) : undefined;
@@ -43,17 +44,23 @@ function retestHistory(runs: ScopeRun[], fingerprint: string) {
     let observation: RetestObservation['observation'] = 'inconclusive';
     if (finding) {
       observation = 'observed';
-      if (basis && missing && comparableRuns(basis, run)) recurrenceCount++;
+      if (basis && missing && comparableRuns(basis, run)) {
+        recurrenceCount++;
+        lastReturn = {
+          absentId: missing.id, absentAt: missing.createdAt,
+          returnedId: scan.id, returnedAt: scan.createdAt,
+        };
+      }
       basis = run;
-      missing = false;
+      missing = undefined;
     } else if (basis && comparableRuns(basis, run)) {
       observation = 'not_observed';
-      missing = true;
+      missing = scan;
     }
     retests.push({ scanId: scan.id, runId: run.id, createdAt: scan.createdAt, revision: scan.sourceRevision, version: run.version,
       scannerStatus: run.status === 'completed' && !hasCompleteChecks(run) ? 'partial' : run.status, observation, findingId: finding?.id ?? null });
   }
-  return { retests, recurrenceCount };
+  return { retests, recurrenceCount, lastReturn };
 }
 
 export class VulnerabilityService {
@@ -63,15 +70,64 @@ export class VulnerabilityService {
     return redactText(value, [this.config.ai.openaiKey, this.config.githubToken]);
   }
 
-  private collect(detailId?: string) {
+  // Compare each saved npm baseline only with the latest run in its own scope.
+  private fixSnapshots(scopes: Map<string, ScopeRun[]>) {
+    const snapshots: FixSnapshot[] = [];
+    for (const [key, attempts] of scopes) {
+      const latest = attempts.at(-1)!;
+      if (latest.run.scannerId !== 'npm-audit' || latest.scan.mode !== 'static') continue;
+      const dependencyKey = (finding: typeof findings.$inferSelect) =>
+        npmDependencyKey({ ...finding, scannerId: 'npm-audit' });
+      const current = new Set<string>();
+      if (latest.run.status === 'completed') {
+        for (const finding of latest.matches.values()) {
+          const match = dependencyKey(finding);
+          if (match) current.add(match);
+        }
+      }
+      for (const { scan, run, matches } of attempts) {
+        if (run.status !== 'completed' || !matches.size) continue;
+        const snapshot: FixSnapshot = {
+          projectId: scan.projectId, branch: scan.sourceBranch, createdAt: scan.createdAt,
+          scanId: scan.id, latestScanId: latest.scan.id, entries: [],
+        };
+        const complete = comparableRuns(run, latest.run);
+        for (const [fingerprint, finding] of matches) {
+          const match = dependencyKey(finding);
+          const reported = latest.run.status === 'completed' &&
+            (latest.matches.has(fingerprint) || (match !== null && current.has(match)));
+          const fix = finding.npmFix;
+          snapshot.entries.push({
+            id: vulnerabilityIdentity(key, fingerprint), findingId: finding.id, name: this.safe(finding.packageName ?? 'Unknown package'),
+            version: finding.packageVersion && this.safe(finding.packageVersion), rule: this.safe(finding.ruleId),
+            severity: finding.severity, fix: fix ? { ...fix, direct: fix.direct && this.safe(fix.direct),
+              version: fix.version && this.safe(fix.version) } : null,
+            observation: reported ? 'observed' : complete ? 'not_observed' : 'inconclusive',
+          });
+        }
+        snapshots.push(snapshot);
+      }
+    }
+    return snapshots.reverse();
+  }
+
+  private collect(detailId?: string, includePlan = false, projectId?: string) {
     const db = this.database.db;
     const runs = db.select({ scan: scans, run: scannerRuns }).from(scannerRuns)
-      .innerJoin(scans, eq(scannerRuns.scanId, scans.id)).orderBy(scans.createdAt, sql`scans.rowid`, scannerRuns.id).all();
-    const workflow = new Map(db.select().from(vulnerabilityWorkflows).all().map(row => [row.id, row]));
-    const risks = db.select().from(assetRisks).all();
+      .innerJoin(scans, eq(scannerRuns.scanId, scans.id))
+      .where(projectId ? eq(scans.projectId,projectId):undefined)
+      .orderBy(scans.createdAt, sql`scans.rowid`, scannerRuns.id).all();
+    const workflow = new Map(db.select().from(vulnerabilityWorkflows)
+      .where(projectId ? eq(vulnerabilityWorkflows.projectId,projectId):undefined)
+      .all().map(row => [row.id, row]));
+    const risks = db.select().from(assetRisks).where(projectId ? eq(assetRisks.projectId,projectId):undefined).all();
     const criticalities = new Map(risks.map(row => [row.projectId, row.criticality]));
     const byRun = new Map<string, Map<string, typeof findings.$inferSelect>>();
-    for (const finding of db.select().from(findings).all()) {
+    const records=projectId ? db.select({finding:findings}).from(findings)
+      .innerJoin(scannerRuns,eq(scannerRuns.id,findings.scannerRunId))
+      .innerJoin(scans,eq(scans.id,scannerRuns.scanId))
+      .where(eq(scans.projectId,projectId)).all().map(row=>row.finding) : db.select().from(findings).all();
+    for (const finding of records) {
       const rows = byRun.get(finding.scannerRunId) ?? new Map();
       if (!rows.has(finding.fingerprint)) rows.set(finding.fingerprint, finding);
       byRun.set(finding.scannerRunId, rows);
@@ -80,7 +136,7 @@ export class VulnerabilityService {
     const successful = new Map<string, ScopeRun>();
     const observed = new Map<string, { item: Vulnerability; key: string; fingerprint: string }>();
     for (const { scan, run } of runs) {
-      const key = scope(scan, run.scannerId);
+      const key = vulnerabilityScope(scan, run.scannerId);
       const matches = byRun.get(run.id) ?? new Map<string, typeof findings.$inferSelect>();
       const scoped = { scan, run, matches };
       const attempts = scopes.get(key) ?? [];
@@ -89,7 +145,7 @@ export class VulnerabilityService {
       if (hasCompleteChecks(run)) successful.set(key, scoped);
       if (run.status !== 'completed') continue;
       for (const finding of matches.values()) {
-        const id = identity(key, finding.fingerprint);
+        const id = vulnerabilityIdentity(key, finding.fingerprint);
         const old = observed.get(id)?.item;
         const criticality = criticalities.get(scan.projectId) ?? 'normal';
         const score = finding.cvssScore;
@@ -112,11 +168,12 @@ export class VulnerabilityService {
     }
     let detailRetests: RetestObservation[] = [];
     for (const { item, key, fingerprint } of observed.values()) {
-      const { retests, recurrenceCount } = retestHistory(scopes.get(key)!, fingerprint);
+      const { retests, recurrenceCount, lastReturn } = retestHistory(scopes.get(key)!, fingerprint);
       const last = retests.at(-1)!;
       item.latestScanId = last.scanId;
       item.observation = last.observation;
       item.recurrenceCount = recurrenceCount;
+      item.lastReturn = lastReturn;
       if (item.id === detailId) detailRetests = retests.reverse();
     }
     const coverage = [...scopes.entries()].flatMap(([key, attempts]) => {
@@ -126,11 +183,13 @@ export class VulnerabilityService {
         attemptedAt: scan.createdAt, status: run.status === 'completed' && !hasCompleteChecks(run) ? 'partial' : run.status,
         successfulScanId: successful.get(key)?.scan.id ?? null, successfulAt: successful.get(key)?.scan.createdAt ?? null }];
     });
-    const inventory: VulnerabilityInventory = { findings: [...observed.values()].map(({ item }) => item).sort((a, b) => b.lastSeen.localeCompare(a.lastSeen)), coverage, assetRisks: risks };
+    const inventory: VulnerabilityInventory = { fixSnapshots: includePlan ? this.fixSnapshots(scopes) : [], findings: [...observed.values()].map(({ item }) => item).sort((a, b) => b.lastSeen.localeCompare(a.lastSeen)), coverage, assetRisks: risks };
     return { inventory, detailRetests };
   }
 
-  inventory() { return this.collect().inventory; }
+  inventory(includePlan = false, projectId?:string) {
+    return this.collect(undefined, includePlan, projectId).inventory;
+  }
 
   detail(id: string, historyOffset = 0, retestOffset = 0) {
     const { inventory, detailRetests } = this.collect(id);
@@ -192,7 +251,7 @@ export class VulnerabilityService {
     if (!previous) throw new InputError('COMPARISON_CHANGED', 'Comparison changed. Refresh and retry.', 409);
     const previousFindings = db.select({ id: findings.id, fingerprint: findings.fingerprint, scannerId: scannerRuns.scannerId }).from(findings)
       .innerJoin(scannerRuns, eq(findings.scannerRunId, scannerRuns.id)).where(eq(scannerRuns.scanId, previous.id)).all();
-    const previousIds = new Map(previousFindings.map(({ id, fingerprint, scannerId }) => [id, identity(scope(previous, scannerId), fingerprint)]));
+    const previousIds = new Map(previousFindings.map(({ id, fingerprint, scannerId }) => [id, vulnerabilityIdentity(vulnerabilityScope(previous, scannerId), fingerprint)]));
     const items = new Map(this.inventory().findings.map(item => [item.id, item]));
     const currentDependencies = new Set(report.findings.map(npmDependencyKey).filter(key => key !== null));
     const entries: ComparisonResolution['entries'] = comparison.notObservedFindings.map(finding => {

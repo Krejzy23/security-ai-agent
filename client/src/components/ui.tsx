@@ -24,15 +24,9 @@ export function Panel({
       {(title || action) && (
         <header className="app-panel-header mb-4 flex flex-wrap items-start justify-between gap-3">
           <div>
-            {title && (
-              <h2 className="app-panel-title">
-                {title}
-              </h2>
-            )}
+            {title && <h2 className="app-panel-title">{title}</h2>}
             {description && (
-              <p className="app-panel-description">
-                {description}
-              </p>
+              <p className="app-panel-description">{description}</p>
             )}
           </div>
           {action}
@@ -155,11 +149,13 @@ export const scannerDescriptions: Record<string, string> = {
   gitleaks: "Secret detection with redacted evidence",
   "zap-passive": "Passive analysis of one authorized local test URL",
   "zap-crawl": "Bounded crawl of explicitly approved local pages",
-  "zap-active": "Restricted active reflected-XSS check on an approved GET parameter",
+  "zap-active":
+    "Restricted active reflected-XSS check on an approved GET parameter",
   "expo-doctor": "Restricted offline Expo manifest diagnostics",
   "mobsf-static":
     "Static APK / IPA analysis in an isolated local MobSF service",
-  "mobsf-dynamic": "Execute one approved Android activity in a dedicated isolated emulator",
+  "mobsf-dynamic":
+    "Execute one approved Android activity in a dedicated isolated emulator",
   "trivy-config":
     "Dockerfile, Kubernetes, CloudFormation and Azure ARM static checks",
 };

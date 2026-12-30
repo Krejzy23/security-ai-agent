@@ -1,8 +1,10 @@
+import { captureDependencies } from '../projects/dependencies.js';
+import { dependencySnapshots } from '../../db/schema/index.js';
 import { checkStillApproved, projectConfig } from '../projects/approvals.js';
 import { randomUUID } from 'node:crypto';
 import { eq, inArray, desc, sql } from 'drizzle-orm';
 import type { AppDatabase } from '../../db/client.js';
-import { projects, scans, scannerRuns, findings, aiActions, memoryEntries, deletedScanAiUsage, cveMonitorRuns, cveSchedules } from '../../db/schema/index.js';
+import { projects, scans, scannerRuns, findings, pdfUsage, aiActions, memoryEntries, deletedScanAiUsage, cveMonitorRuns, cveSchedules } from '../../db/schema/index.js';
 import type { Config } from '../../config/index.js';
 import { InputError, approvedProject } from '../projects/source.js';
 import { approvedRepository } from '../projects/github.js';
@@ -16,13 +18,17 @@ import { SecurityPolicyService } from '../security-policies/service.js';
 import { labTarget, runLabScanner, runRemoteZap, runRemoteZapCrawl, zapSessionStatus, resetZapSession } from '../lab/runner.js';
 import { findingZapDetails } from '../lab/zap-details.js';
 
+type AuditOutput = Awaited<ReturnType<typeof auditProject>>;
+type AuditAdapter = (...args: Parameters<typeof auditProject>) =>
+  Promise<Omit<AuditOutput, 'licenses'> & { licenses?: AuditOutput['licenses'] }>;
+
 export class ScanService {
   private active = new Map<string, AbortController>();
   private pending: string[] = [];
   private stopped = false;
   private resettingZap = false;
   private get gates() { return new SecurityPolicyService(this.database); }
-  constructor(private database: AppDatabase, private config: Config, private audit = auditProject, private local = runLocalScanner, private source = withScanSource, private lab = runLabScanner, private remoteLab = runRemoteZap, private resetZap = resetZapSession, private remoteCrawl = runRemoteZapCrawl) {}
+  constructor(private database: AppDatabase, private config: Config, private audit: AuditAdapter = auditProject, private local = runLocalScanner, private source = withScanSource, private lab = runLabScanner, private remoteLab = runRemoteZap, private resetZap = resetZapSession, private remoteCrawl = runRemoteZapCrawl) {}
 
   recover() {
     const now = new Date().toISOString();
@@ -173,6 +179,7 @@ export class ScanService {
         const onVersion = (version: string) => {
           this.database.db.update(scannerRuns).set({ version }).where(eq(scannerRuns.id, run.id)).run();
         };
+        let inventory: import('@appsec/shared').DependencySnapshot | undefined;
         let normalized;
         if (scan.labTargetUrl && run.scannerId === 'zap-crawl' && scan.labTargetUrls) {
           normalized = await this.remoteCrawl(config, scan.labTargetUrl, scan.labTargetUrls, run.id, signal, onVersion);
@@ -183,6 +190,7 @@ export class ScanService {
         } else if (run.scannerId === 'npm-audit') {
           const output = await this.audit(root, config.approvedRoots, config.npmCliPath, signal, onVersion);
           normalized = normalizeAudit(output.stdout, output.code, output.packages, run.id);
+          inventory = captureDependencies(id, output.packages, output.licenses, normalized.findings, config);
         } else if (run.scannerId === 'semgrep' || run.scannerId === 'gitleaks' || run.scannerId === 'osv-scanner' || run.scannerId === 'trivy-config') {
           normalized = await this.local(run.scannerId, root, config, run.id, signal, onVersion);
         } else {
@@ -191,6 +199,7 @@ export class ScanService {
         signal.throwIfAborted();
         const finishedAt = new Date().toISOString();
         this.database.db.transaction(tx => {
+          if (inventory) tx.insert(dependencySnapshots).values({ scanId: id, inventory }).run();
           for (const finding of normalized.findings) tx.insert(findings).values(finding).run();
           tx.update(scannerRuns).set({ status: 'completed', summary: normalized.summary, finishedAt }).where(eq(scannerRuns.id, run.id)).run();
         });
@@ -231,7 +240,14 @@ export class ScanService {
       }
       const monitoring = tx.select().from(cveMonitorRuns).where(eq(cveMonitorRuns.scanId, id)).get();
       if (monitoring && ['starting', 'queued', 'running'].includes(monitoring.status)) throw new InputError('MONITOR_PENDING', 'Wait for monitoring results to be recorded before deleting', 409);
-      const actions = tx.select().from(aiActions).where(eq(aiActions.scanId, id)).all();
+      const summaries = tx.select().from(pdfUsage).where(eq(pdfUsage.scanId, id)).all();
+      const actions = [
+        ...tx.select().from(aiActions).where(eq(aiActions.scanId, id)).all(),
+        ...summaries.map(row => ({
+          ...row, status: row.finishedAt ? 'completed' : 'running', provider: 'ollama' as const,
+          estimatedCostMicros: 0, reservedCostMicros: 0,
+        })),
+      ];
       if (actions.some(action => action.status === 'running')) {
         throw new InputError('AI_BUSY', 'Wait for the AI analysis to finish before deleting the scan', 409);
       }

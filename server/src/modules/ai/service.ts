@@ -1,14 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, desc, eq, gte, isNotNull, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, isNull, isNotNull, sql } from 'drizzle-orm';
 import type { AiProviderId, AiTool } from '@appsec/shared';
 import { aiAssessmentSchema } from '@appsec/shared';
 import type { AppDatabase } from '../../db/client.js';
-import { aiActions, scans, deletedScanAiUsage } from '../../db/schema/index.js';
+import { aiActions, pdfUsage, scans, deletedScanAiUsage } from '../../db/schema/index.js';
 import type { Config } from '../../config/index.js';
 import { InputError } from '../projects/source.js';
 import { executeApprovedTool, findingContext, safeAssessment } from './context.js';
 import { createProvider, costMicros, estimatedInputTokens, getProviderSettings, ProviderError, ollamaAvailability } from './providers.js';
-import type { AiProvider, ProviderSettings } from './providers.js';
+import type { AiProvider, ProviderSettings, SummaryFormat } from './providers.js';
 import { replaySource, retrieveMemory } from '../memory/service.js';
 
 type Action = typeof aiActions.$inferSelect;
@@ -29,6 +29,7 @@ export class AiService {
     return { providers, perScanTokens: scanTokens, dailyTokens, dailyCostMicros, maxOutputTokens };
   }
   recover() {
+    this.database.db.update(pdfUsage).set({ finishedAt: new Date().toISOString() }).where(isNull(pdfUsage.finishedAt)).run();
     this.database.db.update(aiActions).set({ status: 'failed', safeError: 'Server restarted during AI request; usage is unknown', finishedAt: new Date().toISOString() }).where(eq(aiActions.status, 'running')).run();
   }
   private credentials() { return [this.config.ai.openaiKey, this.config.githubToken]; }
@@ -62,12 +63,25 @@ export class AiService {
       costMicros: sql<number>`coalesce(sum(coalesce(${aiActions.estimatedCostMicros}, ${aiActions.reservedCostMicros})), 0)`,
       unknownCalls: sql<number>`coalesce(sum(case when ${aiActions.inputTokens} is null or ${aiActions.outputTokens} is null then 1 else 0 end), 0)`,
     }).from(aiActions).where(filter).groupBy(aiActions.provider, aiActions.model).all();
-    if (!daily || scanId) return rows;
-    const archived = this.database.db.select().from(deletedScanAiUsage).where(eq(deletedScanAiUsage.day, startOfDay.toISOString().slice(0, 10))).all();
-    for (const { day: _day, ...usage } of archived) {
-      void _day;
+    const summaries = this.database.db.select({
+      provider: sql<'ollama'>`'ollama'`, model: pdfUsage.model,
+      actualInput: sql<number>`coalesce(sum(${pdfUsage.inputTokens}), 0)`,
+      actualOutput: sql<number>`coalesce(sum(${pdfUsage.outputTokens}), 0)`,
+      chargedTokens: sql<number>`sum(coalesce(${pdfUsage.inputTokens}, ${pdfUsage.estimatedInputTokens}) + coalesce(${pdfUsage.outputTokens}, ${pdfUsage.maxOutputTokens}))`,
+      costMicros: sql<number>`0`,
+      unknownCalls: sql<number>`sum(case when ${pdfUsage.inputTokens} is null then 1 else 0 end)`,
+    }).from(pdfUsage).where(and(scanId ? eq(pdfUsage.scanId, scanId) : undefined,
+      daily ? gte(pdfUsage.approvedAt, startOfDay.toISOString()) : undefined)).groupBy(pdfUsage.model).all();
+    const archived = daily && !scanId ? this.database.db.select().from(deletedScanAiUsage)
+      .where(eq(deletedScanAiUsage.day, startOfDay.toISOString().slice(0, 10))).all() : [];
+    const combined: typeof rows = [...archived, ...summaries];
+    for (const usage of combined) {
       const existing = rows.find(row => row.provider === usage.provider && row.model === usage.model);
-      if (!existing) { rows.push(usage); continue; }
+      if (!existing) {
+        const { provider, model, actualInput, actualOutput, chargedTokens, costMicros, unknownCalls } = usage;
+        rows.push({ provider, model, actualInput, actualOutput, chargedTokens, costMicros, unknownCalls });
+        continue;
+      }
       existing.actualInput += usage.actualInput;
       existing.actualOutput += usage.actualOutput;
       existing.chargedTokens += usage.chargedTokens;
@@ -145,6 +159,45 @@ export class AiService {
     if (!updated.changes) throw new InputError('AI_ACTION_STATE', 'AI action is not pending', 409);
     return this.get(id);
   }
+  private checkBudget(scanId: string, requestTokens: number, reservedCost: number) {
+      const scanTokens = this.usageFor(scanId).reduce((sum, item) => sum + item.chargedTokens, 0);
+      const today = this.usageFor(undefined, true);
+      const dailyTokens = today.reduce((sum, item) => sum + item.chargedTokens, 0);
+      const dailyCost = today.reduce((sum, item) => sum + item.costMicros, 0);
+      if (scanTokens + requestTokens > this.config.ai.scanTokens || dailyTokens + requestTokens > this.config.ai.dailyTokens ||
+        dailyCost + reservedCost > this.config.ai.dailyCostMicros) throw new InputError('AI_BUDGET', 'AI token or estimated cost budget would be exceeded', 409);
+  }
+  async pdfSummary(scanId: string, context: string, format: SummaryFormat, signal: AbortSignal) {
+    const settings = this.requireProvider('ollama');
+    this.requireScan(scanId);
+    if (this.active.size) throw new InputError('AI_BUSY', 'Another AI request is running', 409);
+    signal.throwIfAborted();
+    const id = randomUUID();
+    const estimate = estimatedInputTokens(context, format);
+    const limit = Math.min(384, this.config.ai.maxOutputTokens);
+    if (estimate + limit > 8192) throw new InputError('AI_LIMIT', 'Report exceeds local context limit', 409);
+    this.database.db.transaction(tx => {
+      this.checkBudget(scanId, estimate + limit, 0);
+      tx.insert(pdfUsage).values({
+        id, scanId, model: settings.model, approvedAt: new Date().toISOString(),
+        estimatedInputTokens: estimate, maxOutputTokens: limit,
+      }).run();
+    });
+    const controller = new AbortController();
+    const combined = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(120000)]);
+    const work = Promise.resolve().then(() => this.provider.generate(settings, context, limit, combined, format))
+      .then(result => {
+        this.database.db.update(pdfUsage).set({ inputTokens: result.inputTokens, outputTokens: result.outputTokens })
+          .where(eq(pdfUsage.id, id)).run();
+        return result.text;
+      }).catch(() => { throw new InputError('AI_UNAVAILABLE', 'Local Ollama request failed. Check the local model or export without a summary.', 502); })
+      .finally(() => {
+        this.active.delete(id);
+        this.database.db.update(pdfUsage).set({ finishedAt: new Date().toISOString() }).where(eq(pdfUsage.id, id)).run();
+      });
+    this.active.set(id, { controller, work: work.then(() => undefined, () => undefined) });
+    return work;
+  }
   approve(id: string, cloudConsent: boolean, paidConsent: boolean) {
     const action = this.get(id);
     const settings = this.requireProvider(action.provider);
@@ -163,13 +216,7 @@ export class AiService {
     }
     if (this.active.size > 0) throw new InputError('AI_BUSY', 'Another AI request is running', 409);
     this.database.db.transaction(tx => {
-      const scanTokens = this.usageFor(action.scanId).reduce((sum, item) => sum + item.chargedTokens, 0);
-      const today = this.usageFor(undefined, true);
-      const dailyTokens = today.reduce((sum, item) => sum + item.chargedTokens, 0);
-      const dailyCost = today.reduce((sum, item) => sum + item.costMicros, 0);
-      const requestTokens = action.estimatedInputTokens + action.maxOutputTokens;
-      if (scanTokens + requestTokens > this.config.ai.scanTokens || dailyTokens + requestTokens > this.config.ai.dailyTokens ||
-        dailyCost + action.reservedCostMicros > this.config.ai.dailyCostMicros) throw new InputError('AI_BUDGET', 'AI token or estimated cost budget would be exceeded', 409);
+      this.checkBudget(action.scanId, action.estimatedInputTokens + action.maxOutputTokens, action.reservedCostMicros);
       const updated = tx.update(aiActions).set({ status: 'running', approvedAt: new Date().toISOString() })
         .where(and(eq(aiActions.id, id), eq(aiActions.status, 'pending'))).run();
       if (!updated.changes) throw new InputError('AI_ACTION_STATE', 'AI action is not pending', 409);

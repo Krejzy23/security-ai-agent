@@ -32,7 +32,7 @@ function npmDependencyGroups(rows: Iterable<[string, ReportFinding]>) {
 
 export class ReportService {
   constructor(private database: AppDatabase, private config: Config) {}
-  private text(value: string) {
+  text(value: string) {
     return redactText(value, [this.config.ai.openaiKey, this.config.githubToken]).replace(/\p{Cc}/gu, char => /[\r\n\t]/.test(char) ? char : '').slice(0, 4000);
   }
   private nullable(value: string | null) { return value === null ? null : this.text(value); }

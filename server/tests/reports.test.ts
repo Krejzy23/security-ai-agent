@@ -2,13 +2,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { request } from 'node:http';
 import { eq } from 'drizzle-orm';
-import { reportSummarySchema, comparisonScanOptionsSchema, projectTrendSchema } from '@appsec/shared';
+import { pdfContentSchema, type PdfOptions, reportSummarySchema, comparisonScanOptionsSchema, projectTrendSchema } from '@appsec/shared';
 import pino from 'pino';
 import { openDatabase } from '../src/db/client.js';
 import type { AppDatabase } from '../src/db/client.js';
 import { applyMigrations } from '../src/db/migration.js';
 import { projects, scans, scannerRuns, findings } from '../src/db/schema/index.js';
 import { parseConfig } from '../src/config/index.js';
+import { preparePdf } from '../src/modules/reports/pdf.js';
+import { VulnerabilityService } from '../src/modules/vulnerabilities/service.js';
 import { ReportService, renderMarkdown } from '../src/modules/reports/service.js';
 import { projectTrend } from '../src/modules/reports/trend.js';
 import { createApp } from '../src/app.js';
@@ -42,6 +44,79 @@ describe('scan reporting', () => {
       description: 'Untrusted [text](https://bad.invalid) and synthetic-server-key', relativePath: '/private/sensitive.js', redactedEvidence: 'SYNTHETIC_RAW_SECRET', reviewStatus: 'confirmed', identifiers: ['CWE-79'], packageName: 'fixture-package', packageVersion: '1.2.3' }).run();
     return id;
   }
+  const defaults:PdfOptions={kind:'technical',privacy:'anonymous',priorities:true,comparison:true,locations:true};
+  function document(id:string,options:Partial<PdfOptions>={},baseline?:string){
+    return pdfContentSchema.parse(preparePdf(database,service,new VulnerabilityService(database,config),id,
+      {...defaults,...options},baseline));
+  }
+
+  it('uses a strict allowlist for portfolio reports including technical fields, baseline and Fix plan',()=>{
+    const earlier=scan('2026-03-01','completed','PRIVATE_BRANCH');
+    const before=run(earlier,'semgrep','1.0');
+    finding(before,'PRIVATE_FINGERPRINT','PRIVATE_OLD');
+    const current=scan('2026-03-02','completed','PRIVATE_BRANCH');
+    const check=run(current,'semgrep','1.0');
+    const id=finding(check,'PRIVATE_ID','PRIVATE_TITLE · user@example.test');
+    database.db.update(findings).set({relativePath:'src/PRIVATE_OWNER/fixture.ts',line:88}).where(eq(findings.id,id)).run();
+    database.db.update(scans).set({sourceRevision:'PRIVATE_COMMIT',sourceError:null}).where(eq(scans.id,current)).run();
+    run(current,'npm-audit','PRIVATE_VERSION','failed');
+    for(const kind of ['executive','technical'] as const){
+      const data=document(current,{kind},earlier);
+      const encoded=JSON.stringify(data);
+      expect(encoded).not.toMatch(/PRIVATE_|sensitive|example.test|fixture-package|fixture-rule|<img|bad.invalid|2026-03|synthetic-server-key|SYNTHETIC_RAW_SECRET/);
+      expect(encoded).not.toContain(project);
+      expect(encoded).not.toContain(earlier);
+      expect(encoded).not.toContain(current);
+      expect(encoded).not.toContain(id);
+      expect(data.coverage).toContain('Incomplete');
+      expect(data.metrics.map(item=>item.value)).toEqual([1,0,1,0]);
+      expect(encoded).toContain('Not observed again');
+      expect(encoded).toContain('Human closures recorded against this comparison: 0');
+    }
+    const internal=JSON.stringify(document(current,{privacy:'internal'}));
+    expect(internal).toContain('PRIVATE_TITLE');
+    expect(internal).toContain('src/PRIVATE_OWNER/fixture.ts:88');
+    expect(internal).not.toMatch(/SYNTHETIC_RAW_SECRET|synthetic-server-key|bad.invalid/);
+    const limited=JSON.stringify(document(current,{privacy:'internal',locations:false,comparison:false,priorities:false}));
+    expect(limited).not.toMatch(/PRIVATE_OWNER|Change since baseline|Fix plan · current/);
+  });
+
+  it('counts explicit retest resolutions only for the selected pair and shows the same ranked npm plan',()=>{
+    const earlier=scan('2026-02-01','completed','main',['npm-audit']);
+    const runId=run(earlier,'npm-audit','1.0');
+    for(let i=1;i<=4;i++){
+      const id=finding(runId,'fp'+i);
+      database.db.update(findings).set({packageName:'fixture-'+i,ruleId:'npm:'+i,
+        relativePath:'node_modules/fixture-'+i}).where(eq(findings.id,id)).run();
+    }
+    const before=document(earlier,{kind:'executive'});
+    expect(before.sections.find(s=>s.heading.startsWith('Fix plan'))?.rows.length).toBe(3);
+    const later=scan('2026-02-02','completed','main',['npm-audit']);
+    run(later,'npm-audit','1.0');
+    const workflow=new VulnerabilityService(database,config);
+    const candidate=workflow.comparisonResolution(later,earlier).entries[0]!;
+    expect(candidate.eligible).toBe(true);
+    workflow.resolveComparison(later,{previousScanId:earlier,targets:[{findingId:candidate.findingId,expectedUpdatedAt:null}]});
+    expect(JSON.stringify(document(later,{},earlier))).toContain('Human closures recorded against this comparison: 1');
+    const newest=scan('2026-02-03','completed','main',['npm-audit']);
+    run(newest,'npm-audit','1.0');
+    expect(JSON.stringify(document(newest,{},earlier))).toContain('Human closures recorded against this comparison: 0');
+  });
+  it('distinguishes partial checks and cross-branch results from verified fixes',()=>{
+    const first=scan('2026-03-01','completed','base',['semgrep']);
+    finding(run(first,'semgrep','1'),'before');
+    const next=scan('2026-03-02','completed','feature',['semgrep']);
+    const retest=run(next,'semgrep','1');
+    expect(JSON.stringify(document(next,{},first))).toContain('Different branches');
+    database.db.update(scannerRuns).set({summary:{exceptions:1}}).where(eq(scannerRuns.id,retest)).run();
+    const partial=JSON.stringify(document(next,{},first));
+    expect(partial).toContain('No comparable results');
+    expect(partial).toContain('Incomplete checks');
+    expect(partial).not.toContain('Human closures recorded');
+    expect(()=>document(next,{},next)).toThrow();
+    expect(()=>document(scan('2026-04-01','running'))).toThrow();
+  });
+
   it('never silently substitutes an intervening scan when the original is removed', () => {
     const source = scan('2026-02-01', 'completed', 'main', ['semgrep']);
     const baselineFinding = finding(run(source, 'semgrep', '1'), 'absent');
@@ -306,11 +381,11 @@ describe('scan reporting', () => {
       await new Promise<void>((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
       const address = server.address();
       if (!address || typeof address === 'string') throw new Error('Missing address');
-      const call = (path: string, headers: Record<string, string> = {}) => new Promise<{ status: number; text: string; headers: Record<string, unknown> }>((resolve, reject) => {
-        const req = request({ hostname: '127.0.0.1', port: address.port, path, headers: { Host: '127.0.0.1:4317', ...headers } }, res => {
+      const call = (path: string, headers: Record<string, string> = {}, payload?:unknown) => new Promise<{ status: number; text: string; headers: Record<string, unknown> }>((resolve, reject) => {
+        const req = request({ hostname: '127.0.0.1', port: address.port, path, method:payload?'POST':'GET',headers: { ...(payload?{'Content-Type':'application/json'}:{}),Host: '127.0.0.1:4317', ...headers } }, res => {
           let text = ''; res.setEncoding('utf8'); res.on('data', chunk => { text += chunk; }); res.on('end', () => resolve({ status: res.statusCode ?? 500, text, headers: res.headers }));
         });
-        req.on('error', reject); req.end();
+        req.on('error', reject); req.end(payload?JSON.stringify(payload):undefined);
       });
       const url = `/api/scans/${id}/report/export?format=json`;
       expect((await call(url)).status).toBe(401);
@@ -325,6 +400,23 @@ describe('scan reporting', () => {
       expect(projectTrendSchema.parse(JSON.parse(trendResponse.text).data).projectId).toBe(project);
       expect((await call('/api/projects/invalid/trend', headers)).status).toBe(400);
       expect((await call(`/api/projects/${randomUUID()}/trend`, headers)).status).toBe(404);
+      const earlier = scan('2025-12-01');
+      const preview='/api/scans/'+id+'/report/pdf';
+      const params={options:defaults,baselineId:earlier};
+      expect((await call(preview,{},params)).status).toBe(403);
+      expect((await call(preview,{Origin:'http://127.0.0.1:5173'},params)).status).toBe(401);
+      const trusted={...headers,Origin:'http://127.0.0.1:'+config.port};
+      expect((await call(preview,trusted,{...params,arbitrary:true})).status).toBe(400);
+      expect((await call(preview,trusted,{...params,baselineId:id})).status).toBe(409);
+      const summaryPath=preview+'-summary';
+      expect((await call(summaryPath,{}, {...params,approved:true})).status).toBe(403);
+      expect((await call(summaryPath,trusted,params)).status).toBe(400);
+      expect((await call(summaryPath,trusted,{...params,approved:true,provider:'openai'})).status).toBe(400);
+      expect((await call(summaryPath,trusted,{...params,approved:true,text:'arbitrary prompt'})).status).toBe(400);
+      expect((await call(summaryPath,trusted,{...params,approved:true})).status).toBe(409);
+      const response=await call(preview,trusted,params);
+      expect(response.status).toBe(200);
+      expect(pdfContentSchema.parse(JSON.parse(response.text).data).privacy).toBe('anonymous');
       const json = await call(url, headers);
       expect(json.status).toBe(200);
       expect(json.headers['content-disposition']).toContain(`appsec-scan-${id}.json`);
@@ -337,7 +429,7 @@ describe('scan reporting', () => {
       const markdown = await call(`/api/scans/${id}/report/export?format=markdown`, headers);
       expect(markdown.headers['content-type']).toContain('text/markdown');
       expect(markdown.text).toContain('# AppSec scan report');
-      const earlier = scan('2025-12-01');
+
       const selectedUrl = `/api/scans/${id}/report?baseline=${earlier}`;
       expect((await call(selectedUrl)).status).toBe(401);
       expect(JSON.parse((await call(selectedUrl, headers)).text).data.comparison.previousScanId).toBe(earlier);

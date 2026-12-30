@@ -23,7 +23,12 @@ export function createApp(config: Config, database: AppDatabase, logger: Logger,
     res.set('Cache-Control', 'no-store');
     next();
   });
-  app.use('/api', express.json({ limit: '16kb' }));
+  const parseBody = express.json({ limit: '16kb' });
+  app.use('/api', (req,res,next) => {
+    // Network summaries use their own bounded parser after session authentication.
+    if (/^\/projects\/[^/]+\/network\/?$/.test(req.path) && req.method === 'POST') return next();
+    parseBody(req,res,next);
+  });
   app.use('/api/health', healthRoutes(database));
   app.use('/api', auditRoutes(config, database, service, ai, monitor));
   app.use('/api', (_req, res) => {

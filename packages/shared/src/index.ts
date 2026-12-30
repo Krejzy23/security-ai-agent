@@ -111,3 +111,10 @@ export const findingSchema = z.object({
 export * from './github-actions.js';
 
 export * from './trend.js';
+
+export * from './dependencies.js';
+
+export * from './network.js';
+
+export * from './fix-plan.js';
+export * from './pdf-report.js';

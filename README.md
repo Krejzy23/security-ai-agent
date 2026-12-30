@@ -108,6 +108,12 @@ Choose a web or mobile check and review its authorization requirements. Each mod
 
 ### Reports
 
+Open **Reports → PDF report** on a finished scan. Choose **Executive summary** for one A4 page or **Technical report** for scanner coverage, gate checks and findings. Pick the comparison in Reports first. The Fix plan section ranks up to three currently open, still observed npm groups from that scan. Retest closure counts require a saved human verification event for the exact comparison. Missing results alone cannot prove a repair.
+
+**Generate with Ollama** optionally places a three-sentence summary below the metrics in either PDF. Each click authorizes one local request using the configured model and token budget. Ollama selects from validated sentences based on aggregate counts, coverage and optional comparable changes. No names, paths, evidence or edits go to the model. Regeneration refreshes the report and replaces the wording. Edit individual sentences in anonymized mode or rewrite the internal draft locally. Changing report options or closing the dialog discards the draft. Only token accounting is persisted. Review the preview before sharing. Export also works without Ollama.
+
+PDF opens in **Anonymized** mode. An allowlist removes free text, dates, source identifiers, dependencies, file paths and evidence before preview. Counts and scanner combinations can still be distinctive. **Internal** includes names and technical details. Relative locations are opt-in. Review every page before sharing. Only PDF uses these settings. The browser builds the A4 file locally from flattened images (up to 500 pages or 100 MiB). Text is not searchable. Markdown and JSON remain available for text-based workflows.
+
 Review severity, categories, coverage and comparison results together. Export Markdown for a remediation discussion or JSON for further processing. Check coverage and redaction before sharing an export.
 
 <details>
@@ -265,3 +271,37 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+### npm fix plan
+
+Open **Vulnerabilities → Fix plan** to review npm audit findings per project and branch. The queue uses the most recent npm run. Select an earlier baseline to compare its findings with the latest run. A matching advisory at the same installation path can persist through a version change. Missing findings require comparable, complete coverage. Review the scan comparison before changing workflow status.
+
+New scans retain validated npm fix hints. Direct targets must appear in the root manifest. Older scans and ambiguous dependency chains fall back to affected-package groups. Grouping suggests possible shared work and never installs dependencies. Manual priority replaces the suggestion for each finding. Highest effective priority, severity, asset criticality, fix availability and group size determine the order.
+
+### Dependencies and licenses
+
+Select **Assets → Dependencies** for a local or GitHub asset. Run a new approved npm audit on a synchronized npm lockfile v2/v3 to capture a snapshot. Older scans have no historical inventory. Each completed npm run stores a local inventory alongside its findings. Removing the scan deletes the snapshot. No additional registry request, installation or package script is required for inventory or export.
+
+Search by package, version or license. Direct means a top-level installation declared in the root manifest (including development, optional and peer dependencies). Counts use distinct package/version pairs. A package installed both directly and transitively at the same version appears once as direct. Finding links use the exact audited installation location. Fix plan opens the current asset queue. Compare two snapshots to see added and removed packages and changes to version sets.
+
+The license review reads lockfile declarations only. Missing fields are unknown. Unsupported identifiers and expressions, conflicting declarations and recognized copyleft terms require manual review. These labels do not establish compliance. The CycloneDX 1.6 JSON export is a flat inventory without installation paths, credentials, source URLs or raw evidence. Only unambiguous supported license IDs are included as licenses. Check omitted counts and private package names before sharing.
+
+### Scanner review
+
+In Scan findings, use Scanner review to filter by a reported rule or open the queue of unreviewed matches. The counters distinguish files in the local snapshot from files listed by the tool. A difference may reflect language or rule scope. The difference alone does not block comparisons. An explicitly empty scanned-file list or reported check exceptions still prevent verification. A partial run cannot establish absence in a retest. Older reports without a scanned-file list show unknown coverage. File and line refer to the scanned revision. Source snippets, raw skipped paths and data-flow text are discarded.
+
+Focus one scanner to select an exact rule, advisory, package or file. Review pending opens all unreviewed findings for that scanner. Clear filters restores the full list. Run counters remain independent of text filters. npm audit package counts may differ from normalized findings. Expo Doctor and MobSF Dynamic show diagnostic observations separately. A failed or partial run cannot establish a clean result. Counters only reflect retained report metadata.
+
+### Testing Lab → Network
+
+For an approved project, record an authorized session in Chrome DevTools → Network and export a sanitized HAR. Choose the file in Testing Lab → Network. The browser builds a preview locally without replaying requests. Pick the application host, review all displayed hostnames for sensitive identifiers and confirm before saving. Close the preview to discard it. Only an explicitly saved summary goes to the local authenticated API. No HAR is sent to AI or an external service.
+
+Supported input is HAR 1.1/1.2 up to 10 MiB, 5,000 entries and 200 distinct HTTP(S) hosts. Unsupported entries are counted and skipped. A capture contains canonical hostnames without ports, a primary host index, request order, fixed method categories, response codes, millisecond durations, response body sizes and a skipped count. URLs, paths, query strings, cookies, headers, raw bodies, original dates and file names are excluded. Review hostnames manually: hostname labels can contain private identifiers. A different host may belong to the same operator. Status 0 means no response, and negative sizes and durations mean unknown. Body sizes are not wire traffic.
+
+Select a saved baseline to compare it to a preview or another capture of that project. Use the same user journey and cache settings. New or removed hosts indicate differences between observations, not proof of a security issue. The panel covers browser activity only. The history is capped at 50 captures per asset. Delete a capture with confirmation to free a slot. Deleting a capture does not remove the original file from disk.
+
+### DevSecOps review
+
+Security gates shows the most recent static run per asset. Only a recorded decision for that scan and the current enabled policy qualifies as a pass. Older versions stay in the audit history. Pending, missing, disabled and outdated results stay separate from passes. Imported GitHub Actions summaries are unverified and displayed separately with their policy and revision. Import order does not establish production deployment order.
+
+In Security policies, load an older version as a draft and preview the proposed settings against the latest finished static scan. Preview reads saved evidence without running tools, changing policy or recording a verdict. Saving appends an immutable revision. Re-evaluate the scan under the current version to record a decision. Filter gate history by asset, outcome and origin to inspect individual checks. CI publication and Vercel integration remain manual.

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { and, count, desc, eq, inArray, isNull } from 'drizzle-orm';
-import { gateSeverities, staticPolicyScanners, type GateCheck, type GateEvaluation, type GateResult, type ScanGate, type SecurityPolicyConfig, type SecurityPolicyInput } from '@appsec/shared';
+import { sql, and, count, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { gateSeverities, staticPolicyScanners, type GateHistoryFilter, type GateOverview, type GateCheck, type GateEvaluation, type GateResult, type ScanGate, type SecurityPolicyConfig, type SecurityPolicyInput } from '@appsec/shared';
 import type { AppDatabase } from '../../db/client.js';
-import { findings, projects, scans, scannerRuns, scanPolicyBindings, securityGateEvaluations, securityPolicies } from '../../db/schema/index.js';
+import { ciRunImports, findings, projects, scans, scannerRuns, scanPolicyBindings, securityGateEvaluations, securityPolicies } from '../../db/schema/index.js';
 import { InputError } from '../projects/source.js';
 import { comparableRuns, hasCompleteChecks, previousTerminalScan } from '../scans/comparison.js';
 
@@ -10,7 +10,7 @@ type Scan = typeof scans.$inferSelect;
 type Run = typeof scannerRuns.$inferSelect;
 type Policy = typeof securityPolicies.$inferSelect;
 type Candidate = Pick<typeof findings.$inferSelect, 'id' | 'fingerprint' | 'severity' | 'category'> & { scannerId: string };
-const terminal = ['completed', 'failed', 'cancelled'];
+const terminal: Scan['status'][] = ['completed', 'failed', 'cancelled'];
 const checkComplete = (run: Run) => hasCompleteChecks(run) && run.version !== null && run.summary !== null;
 const candidateKey = (finding: Candidate) => JSON.stringify([finding.scannerId, finding.fingerprint]);
 const missingOutcome = (config: SecurityPolicyConfig) => config.blockIncomplete ? 'failed' : 'inconclusive';
@@ -128,11 +128,55 @@ export class SecurityPolicyService {
     return { outcome: checks.some(row => row.outcome === 'failed') ? 'failed' : checks.some(row => row.outcome === 'inconclusive') ? 'inconclusive' : 'passed', checks, baselineScanId, comparableScanners, excludedScanners };
   }
 
-  private evaluationRows(scanId?: string, offset = 0) {
+  overview(): GateOverview {
+    const db = this.database.db;
+    return db.transaction(() => db.select({ id: projects.id }).from(projects).all().map(({ id }) => {
+      const policy = this.latestPolicy(id);
+      const scan = db.select({ id: scans.id, createdAt: scans.createdAt, revision: scans.sourceRevision, status: scans.status })
+        .from(scans).where(and(eq(scans.projectId, id), eq(scans.mode, 'static')))
+        .orderBy(desc(scans.createdAt), sql`scans.rowid desc`).limit(1).get() ?? null;
+      const imported = db.select().from(ciRunImports).where(eq(ciRunImports.projectId, id))
+        .orderBy(desc(ciRunImports.importedAt), desc(ciRunImports.id)).limit(1).get();
+      const ci = imported ? {
+        importedAt: imported.importedAt, version: imported.result.policyVersion, revision: imported.result.revision,
+        current: !!policy?.enabled && policy.id === imported.result.policyId, outcome: imported.result.outcome,
+      } : null;
+      const row = { projectId: id, policy, scan, ci };
+      if (!policy) return { ...row, state: 'missing_policy' as const };
+      if (!policy.enabled) return { ...row, state: 'disabled' as const };
+      if (!scan) return { ...row, state: 'no_scan' as const };
+      if (!terminal.includes(scan.status)) return { ...row, state: 'pending' as const };
+      const recorded = db.select({
+        policyId:securityGateEvaluations.policyId,
+        verdict:sql<GateResult['outcome']>`json_extract(${securityGateEvaluations.result}, '$.outcome')`,
+      }).from(securityGateEvaluations).where(eq(securityGateEvaluations.scanId,scan.id)).all();
+      const match = recorded.find(entry => entry.policyId === policy.id);
+      if (match) return { ...row, state: match.verdict };
+      return { ...row, state: recorded.length ? 'outdated' as const : 'unevaluated' as const };
+    }));
+  }
+
+  preview(projectId: string, config: SecurityPolicyConfig) {
+    this.getProject(projectId);
+    const scan = this.database.db.select().from(scans)
+      .where(and(eq(scans.projectId, projectId), eq(scans.mode, 'static'), inArray(scans.status, terminal)))
+      .orderBy(desc(scans.createdAt), sql`scans.rowid desc`).limit(1).get();
+    if (!scan) throw new InputError('GATE_PENDING', 'A finished static scan is required for preview', 409);
+    const policy = this.latestPolicy(projectId);
+    const previous = policy?.enabled ? this.database.db.select({result:securityGateEvaluations.result})
+      .from(securityGateEvaluations).where(and(eq(securityGateEvaluations.scanId, scan.id),
+        eq(securityGateEvaluations.policyId, policy.id))).get() : null;
+    return {
+      scanId: scan.id, createdAt: scan.createdAt, result: this.evaluateResult(scan, config),
+      recorded: policy?.enabled && previous ? { version:policy.version, outcome:previous.result.outcome } : null,
+    };
+  }
+
+  private evaluationRows(scanId?: string, offset = 0, filter: GateHistoryFilter = {}) {
     const db = this.database.db;
     const query = db.select({ evaluation: securityGateEvaluations, policy: securityPolicies, projectId: scans.projectId })
       .from(securityGateEvaluations).innerJoin(securityPolicies, eq(securityGateEvaluations.policyId, securityPolicies.id)).innerJoin(scans, eq(securityGateEvaluations.scanId, scans.id));
-    const rows = scanId ? query.where(eq(securityGateEvaluations.scanId, scanId)).orderBy(desc(securityGateEvaluations.evaluatedAt), desc(securityGateEvaluations.id)).all() : query.orderBy(desc(securityGateEvaluations.evaluatedAt), desc(securityGateEvaluations.id)).limit(50).offset(offset).all();
+    const rows = scanId ? query.where(eq(securityGateEvaluations.scanId, scanId)).orderBy(desc(securityGateEvaluations.evaluatedAt), desc(securityGateEvaluations.id)).all() : query.where(this.historyWhere(filter)).orderBy(desc(securityGateEvaluations.evaluatedAt), desc(securityGateEvaluations.id)).limit(50).offset(offset).all();
     return rows.map(({ evaluation, policy, projectId }): GateEvaluation => ({ id: evaluation.id, scanId: evaluation.scanId, projectId, origin: evaluation.origin, evaluatedAt: evaluation.evaluatedAt, policy, result: evaluation.result }));
   }
   gate(scanId: string): ScanGate {
@@ -145,8 +189,17 @@ export class SecurityPolicyService {
     const state = scan.mode !== 'static' ? 'not_applicable' : !terminal.includes(scan.status) ? 'pending' : primaryEvaluation ? primaryEvaluation.result.outcome : boundPolicy || activePolicy ? 'unevaluated' : 'not_configured';
     return { scanId, projectId: scan.projectId, state, boundPolicy, activePolicy, primaryEvaluation, evaluations };
   }
-  history(offset = 0) {
-    return { evaluations: this.evaluationRows(undefined, offset), total: this.database.db.select({ total: count() }).from(securityGateEvaluations).get()!.total };
+  private historyWhere(filter: GateHistoryFilter) {
+    return and(
+      filter.projectId ? eq(scans.projectId, filter.projectId) : undefined,
+      filter.origin ? eq(securityGateEvaluations.origin, filter.origin) : undefined,
+      filter.outcome ? sql`json_extract(${securityGateEvaluations.result}, '$.outcome') = ${filter.outcome}` : undefined,
+    );
+  }
+  history(offset = 0, filter: GateHistoryFilter = {}) {
+    return { evaluations: this.evaluationRows(undefined, offset, filter),
+      total: this.database.db.select({ total: count() }).from(securityGateEvaluations)
+        .innerJoin(scans, eq(scans.id, securityGateEvaluations.scanId)).where(this.historyWhere(filter)).get()!.total };
   }
 
   evaluate(scanId: string, policyId: string, origin: 'automatic' | 'manual' = 'manual') {

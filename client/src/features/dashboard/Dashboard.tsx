@@ -58,6 +58,10 @@ export function Dashboard({
   } = workspace;
   const tracked = inventory?.findings ?? [];
   const observed = tracked.filter((row) => row.observation === "observed");
+  const returned = observed.filter(row => row.lastReturn && row.reviewStatus !== "false_positive" &&
+    row.workflow.status !== "accepted_risk").sort((a,b) =>
+      Number(b.workflow.status === "resolved") - Number(a.workflow.status === "resolved") ||
+      b.lastReturn!.returnedAt.localeCompare(a.lastReturn!.returnedAt));
   const open = tracked.filter((row) =>
     ["open", "in_progress"].includes(row.workflow.status),
   );
@@ -171,6 +175,36 @@ export function Dashboard({
           ),
         )}
       </div>
+      {returned.length > 0 && (
+        <Panel title={"Returning findings · " + returned.length}
+          description="Still present after a gap in comparable scans. Resolved items appear first. Accepted risks and false positives are hidden.">
+          <div className="max-h-80 divide-y divide-slate-700 overflow-auto">
+            {returned.map(row => {
+              const event = row.lastReturn!;
+              return (
+                <article key={row.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                  <div className="min-w-0 flex-1 basis-64">
+                    <p className="text-xs text-slate-400">
+                      {projects.find(project => project.id === row.projectId)?.name ?? "Asset"} · {row.branch ?? "local"} · {row.scannerId}
+                    </p>
+                    <h4 className="my-1 break-words text-sm font-medium">{row.title}</h4>
+                    <p className="text-xs text-slate-400">
+                      Last absent {new Date(event.absentAt).toLocaleString()} → Reported again {new Date(event.returnedAt).toLocaleString()}
+                    </p>
+                  </div>
+                  {row.workflow.status === "resolved" && <span className="text-xs text-amber-300">Marked resolved</span>}
+                  <button className={secondary} onClick={() => navigate("scans", {
+                    scanId: event.returnedId, baselineScanId: event.absentId,
+                  })}>Compare scans</button>
+                  <button className={secondary} onClick={() => navigate("management", {
+                    findingId: row.findingId,
+                  })}>Review workflow</button>
+                </article>
+              );
+            })}
+          </div>
+        </Panel>
+      )}
       <div className="grid items-stretch gap-5 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,1.3fr)]">
         <Panel
           title="Finding severity"

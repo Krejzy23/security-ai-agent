@@ -39,8 +39,10 @@ const ollamaResponse = z.object({
 
 export type ProviderSettings = { id: AiProviderId; model: string; inputRate: number; outputRate: number };
 export type ProviderResult = { text: string | null; inputTokens: number; outputTokens: number };
+export const summaryInstructions = 'Compose a concise security report by selecting one exact sentence per field. Prioritize material risk, coverage gaps and actionable next steps for the audience. Return JSON only.';
+export type SummaryFormat = { type: 'object'; additionalProperties: false; properties: Record<string, { type: 'string'; enum: string[] }>; required: string[] };
 export interface AiProvider {
-  generate(settings: ProviderSettings, context: string, maxOutputTokens: number, signal: AbortSignal): Promise<ProviderResult>;
+  generate(settings: ProviderSettings, context: string, maxOutputTokens: number, signal: AbortSignal, summary?: SummaryFormat): Promise<ProviderResult>;
 }
 
 export function getProviderSettings(config: Config, id: AiProviderId): ProviderSettings | null {
@@ -53,9 +55,9 @@ export function getProviderSettings(config: Config, id: AiProviderId): ProviderS
   return { id, model: ai.ollamaModel, inputRate: 0, outputRate: 0 };
 }
 
-export function estimatedInputTokens(context: string) {
+export function estimatedInputTokens(context: string, summary?: SummaryFormat) {
   // Deliberately conservative byte-based reservation, with allowance for provider overhead.
-  return Buffer.byteLength(JSON.stringify({ instructions: AI_INSTRUCTIONS, context, outputSchema }), 'utf8') + 1024;
+  return Buffer.byteLength(JSON.stringify({ instructions: summary ? summaryInstructions : AI_INSTRUCTIONS, context, outputSchema: summary ?? outputSchema }), 'utf8') + 1024;
 }
 
 export function costMicros(input: number, output: number, settings: Pick<ProviderSettings, 'inputRate' | 'outputRate'>) {
@@ -118,10 +120,11 @@ export async function ollamaAvailability(settings: ProviderSettings, transport: 
 
 export function createProvider(config: Config, transport: typeof fetch = fetch): AiProvider {
   return {
-    async generate(settings, context, maxOutputTokens, signal) {
+    async generate(settings, context, maxOutputTokens, signal, summary) {
       const current = getProviderSettings(config, settings.id);
       if (!current || current.model !== settings.model) throw new InputError('AI_DISABLED', 'AI provider is disabled or changed', 409);
-      const messages = [{ role: 'system', content: AI_INSTRUCTIONS }, { role: 'user', content: context }];
+      if (summary && settings.id !== 'ollama') throw new ProviderError('Ollama model is not confirmed local');
+      const messages = [{ role: 'system', content: summary ? summaryInstructions : AI_INSTRUCTIONS }, { role: 'user', content: context }];
       if (settings.id === 'openai') {
         const raw = await postJson('https://api.openai.com/v1/responses', {
           model: settings.model, instructions: AI_INSTRUCTIONS, input: context, store: false,
@@ -136,8 +139,8 @@ export function createProvider(config: Config, transport: typeof fetch = fetch):
       }
       await confirmLocalOllamaModel(settings.model, signal, transport);
       const raw = await postJson('http://127.0.0.1:11434/api/chat', {
-        model: settings.model, messages, stream: false, format: outputSchema, think: false,
-        options: { num_predict: maxOutputTokens, num_ctx: 8192, temperature: 0 },
+        model: settings.model, messages, stream: false, format: summary ?? outputSchema, think: false,
+        options: { num_predict: maxOutputTokens, num_ctx: 8192, temperature: summary ? 0.65 : 0 },
       }, signal, transport);
       const parsed = ollamaResponse.safeParse(raw);
       if (!parsed.success) throw new ProviderError('AI provider response invalid');

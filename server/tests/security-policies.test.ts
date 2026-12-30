@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
 import pino from 'pino';
-import { scanGateSchema, securityPolicyInputSchema, type SecurityPolicyConfig } from '@appsec/shared';
+import { gateOverviewSchema, policyPreviewSchema, scanGateSchema, securityPolicyInputSchema, type SecurityPolicyConfig } from '@appsec/shared';
 import { openDatabase, type AppDatabase } from '../src/db/client.js';
 import { applyMigrations } from '../src/db/migration.js';
 import { projects, scans, scannerRuns, findings } from '../src/db/schema/index.js';
@@ -50,6 +50,37 @@ function finding(runId: string, fingerprint: string, severity: 'critical' | 'hig
 }
 
 describe('security policies and deterministic gates', () => {
+  it('keeps simulations read-only and uses only the latest local gate for the current version', () => {
+    const overview = () => gateOverviewSchema.parse(policies.overview()).find(row=>row.projectId===projectId)!;
+    expect(overview().state).toBe('missing_policy');
+    expect(()=>policies.preview(projectId,config)).toThrow('finished');
+    const first = save();
+    expect(overview().state).toBe('no_scan');
+    const clean = scan();
+    run(clean);
+    expect(overview().state).toBe('unevaluated');
+    policies.evaluate(clean,first.id);
+    expect(overview().state).toBe('passed');
+    expect(policies.preview(projectId,config).recorded).toEqual({version:1,outcome:'passed'});
+    const next = save({requiredScanners:['npm-audit','semgrep']},first.version);
+    expect(overview().state).toBe('outdated');
+    const simulated = policyPreviewSchema.parse(policies.preview(projectId,next.config));
+    expect(simulated.recorded).toBeNull();
+    expect(simulated).toMatchObject({scanId:clean,result:{outcome:'failed'}});
+    expect(policies.history().total).toBe(1);
+    expect(policies.policies(projectId).current?.id).toBe(next.id);
+    policies.evaluate(clean,next.id);
+    expect(overview().state).toBe('failed');
+    expect(policies.history(0,{projectId,outcome:'failed',origin:'manual'})).toMatchObject({total:1,evaluations:[{policy:{id:next.id}}]});
+    expect(policies.history(0,{projectId,origin:'automatic'}).total).toBe(0);
+    expect(policies.history(0,{projectId:randomUUID()}).total).toBe(0);
+    expect(policies.history(50,{projectId}).total).toBe(2);
+    scan({status:'running'});
+    expect(overview().state).toBe('pending');
+    expect(policies.preview(projectId,config).scanId).toBe(clean);
+    save({},next.version,false);
+    expect(overview().state).toBe('disabled');
+  });
   it('creates immutable policy revisions and rejects stale edits and invalid scanner options', () => {
     const first = save();
     const second = save({ blockIncomplete: false }, first.version);
@@ -174,9 +205,21 @@ describe('security policies and deterministic gates', () => {
       expect(saved.status).toBe(201);
       const policyId = JSON.parse(saved.text).data.id;
       const scanId = scan(); run(scanId);
+      expect((await call('/api/security-gates/overview')).status).toBe(401);
+      expect((await call('/api/security-gates?outcome=invalid','GET',auth)).status).toBe(400);
+      expect((await call(path+'/preview','POST',auth,{config})).status).toBe(403);
+      expect((await call(path+'/preview','POST',trusted,{config,extra:true})).status).toBe(400);
+      const preview=await call(path+'/preview','POST',trusted,{config});
+      expect(preview.status).toBe(200);
+      expect(policyPreviewSchema.parse(JSON.parse(preview.text).data).scanId).toBe(scanId);
+      expect(policies.history().total).toBe(0);
       expect((await call(`/api/security-gates/scans/${scanId}/evaluate`, 'POST', auth, { policyId })).status).toBe(403);
       expect((await call(`/api/security-gates/scans/${scanId}/evaluate`, 'POST', trusted, { policyId })).status).toBe(200);
       expect(scanGateSchema.parse(JSON.parse((await call(`/api/security-gates/scans/${scanId}`, 'GET', auth)).text).data).state).toBe('passed');
+      const overview=await call('/api/security-gates/overview','GET',auth);
+      expect(gateOverviewSchema.parse(JSON.parse(overview.text).data)[0]?.state).toBe('passed');
+      const filtered=await call('/api/security-gates?projectId='+projectId+'&outcome=passed&origin=manual','GET',auth);
+      expect(JSON.parse(filtered.text).data.total).toBe(1);
     } finally { if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); }
   });
 });

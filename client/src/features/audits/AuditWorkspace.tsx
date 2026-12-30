@@ -85,6 +85,8 @@ export function AuditWorkspace({
     case "assets":
       return (
         <AssetsPage
+          onOpen={openFinding}
+          onPlan={(projectId) => navigate("management", {projectId})}
           projects={projects}
           onRegistered={refresh}
           onScan={(projectId) => navigate("newScan", { projectId })}
@@ -132,6 +134,9 @@ export function AuditWorkspace({
     case "management":
       return (
         <VulnerabilityManagement
+          key={route.findingId ?? route.projectId}
+          initialFinding={route.findingId}
+          planProject={route.projectId}
           projects={projects}
           revision={revision}
           onOpen={openFinding}

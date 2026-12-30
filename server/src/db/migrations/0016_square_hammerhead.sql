@@ -1,0 +1,1 @@
+ALTER TABLE `findings` ADD `npm_fix` text;

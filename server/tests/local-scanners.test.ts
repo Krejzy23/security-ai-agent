@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile, readFile } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { comparableRuns } from '../src/modules/scans/comparison.js';
 import { normalizeSemgrep, normalizeGitleaks } from '../src/modules/scanners/local-results.js';
 import { localArguments, localExecutable, localVersion } from '../src/modules/scanners/local-runner.js';
 import { sourceSnapshot } from '../src/modules/projects/source-snapshot.js';
@@ -49,6 +50,37 @@ describe('local scanner adapters', () => {
     expect([...snapshot.paths.keys()].sort()).toEqual(['.env', 'unsafe.js']);
     expect(snapshot.skipped).toBeGreaterThanOrEqual(4);
     await expect(sourceSnapshot(root, [], join(directory, 'other'), signal)).rejects.toThrow('not in the approved');
+  });
+  it('allows comparison of two successful 12-of-31 reports without counting scope as errors', () => {
+    const paths = new Map(Array.from({ length: 31 }, (_, i) => ['fixture' + i + '.js', 2] as const));
+    const scanned = [...paths.keys()].slice(0, 12);
+    const output = JSON.stringify({ results: [], errors: [], paths: { scanned } });
+    const run = { status: 'completed' as const, version: '1.190.0',
+      summary: normalizeSemgrep(output, 0, directory, paths, 'run').summary };
+    expect(run.summary).toMatchObject({ reportedFiles: 12, unreportedFiles: 19, exceptions: 0 });
+    expect(comparableRuns(run, run)).toBe(true);
+    expect(comparableRuns(run, { ...run, summary: { exceptions: 19 } })).toBe(false);
+  });
+  it('distinguishes rule scope from incomplete checks and discards raw report paths', () => {
+    const report = JSON.parse(semgrep);
+    const files = new Map([['unsafe.js', 3], ['other.js', 1]]);
+    const parse = (scanned: string[], skipped: unknown[] = []) => normalizeSemgrep(JSON.stringify({
+      ...report, paths: { scanned, skipped },
+    }), 0, directory, files, 'run');
+    const partial = parse(['source/unsafe.js', 'source/unsafe.js']);
+    expect(partial.summary).toMatchObject({ reportedFiles: 1, unreportedFiles: 1, exceptions: 0 });
+    const run = { status: 'completed' as const, version: '1.190.0', summary: partial.summary };
+    expect(comparableRuns(run, run)).toBe(true);
+    const explicit = parse(['source/unsafe.js'], [{ reason: 'parse_error', path: 'PRIVATE_FIXTURE' }]);
+    expect(JSON.stringify(explicit)).not.toContain('PRIVATE_FIXTURE');
+    expect(comparableRuns(run, { ...run, summary: explicit.summary })).toBe(false);
+    expect(parse(['source/unsafe.js'], [{ reason: 'wrong_language' }]).summary).toMatchObject({ exceptions: 0 });
+    const empty = normalizeSemgrep(JSON.stringify({ results: [], errors: [], paths: { scanned: [] } }), 0, directory, files, 'run');
+    expect(comparableRuns(run, { ...run, summary: empty.summary })).toBe(false);
+    expect(JSON.stringify(partial)).not.toContain('PRIVATE_FIXTURE');
+    expect(parse(['source/unsafe.js', 'source/other.js']).summary).toMatchObject({ exceptions: 0 });
+    expect(() => parse(['source/other.js'])).toThrow();
+    expect(() => parse(['../private.js'])).toThrow();
   });
   it('normalizes Semgrep findings, drops untrusted source snippets and deduplicates', () => {
     const result = normalizeSemgrep(semgrep, 0, directory, paths, 'run');

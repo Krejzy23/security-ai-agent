@@ -108,7 +108,7 @@ GitHub access requires the operator to authorize exact `owner/repository` identi
 APPROVED_GITHUB_REPOS=["your-account/your-repository"]
 ```
 
-For private repositories, optionally set `APPSEC_GITHUB_TOKEN` in the private `.env` or shell to a least-privilege, read-only GitHub token restricted to the approved repositories. The token stays server-side and is used only for the authenticated HTTPS fetch. It is not accepted through the API or stored in SQLite. Public repositories work without a token.
+For private repositories, optionally set `APPSEC_GITHUB_TOKEN` in the private `.env` or shell to a least-privilege, read-only GitHub token restricted to the approved repositories. The token stays server-side and is used for authenticated Git fetches and explicitly requested GitHub Actions status checks. It is not accepted through the API or stored in SQLite. Public repositories work without a token.
 
 Choose **GitHub repository** in the project registration form and enter the approved identifier and default branch (e.g. `main`). Only environment-approved repositories support branch overrides. Browser approvals cover the reviewed branch only. Confirm GitHub network access independently from npm audit consent. Registration itself does not contact GitHub.
 
@@ -336,6 +336,15 @@ New static scans bind to the enabled policy version at queue time and automatica
 Apply migration `0008` before starting an upgraded backend (`npm run db:migrate`). Existing projects have no enabled policy until the user configures one. This milestone records local gate decisions; GitHub workflow enforcement and required status checks are a later integration. No repository code is executed or modified by a policy evaluation.
 
 ### GitHub Actions Integration (9.2)
+
+#### Read-only installation check
+
+Open **DevSecOps → GitHub Actions**, generate the YAML with your reviewed project settings and copy or download it. Open the GitHub editor to review the target repository and branch and add the file manually. If it already exists, inspect it in GitHub before changing anything. Use a pull request and review the diff before merging. Saving the YAML on GitHub can trigger jobs and consume Actions minutes. This application does not create commits, activate workflows, change required checks or trigger jobs.
+
+Check the consent box for one read of the selected repository. The server contacts only api.github.com using GET, without redirects or background polling. No local policy, YAML, code or import is sent. Public assets can be read anonymously subject to API limits. For private repositories, use APPSEC_GITHUB_TOKEN in the server environment with repository-specific Contents: read and Actions: read plus standard metadata access. No write permission is needed. A 404 may indicate missing permission.
+
+The file check reads the authorized branch and compares exact bytes against a fresh server export when available. Formatting alone can produce a difference. Workflow status and up to 20 recent branch runs are shown when the approved branch is the GitHub default branch. The branch filter can exclude pull requests from other head branches. The summary match checks run, attempt, repository, revision and event. It does not authenticate the artifact or prove that a particular file ran. Check the original attempt on GitHub, especially for pull requests where the merge SHA may differ from the head SHA.
+
 
 Open **DevSecOps → GitHub Actions** and select a registered GitHub asset still present in `APPROVED_GITHUB_REPOS`. Create an enabled all-findings security policy, then select npm audit, Semgrep and/or Gitleaks. All required scanners must be included (including Gitleaks for secret blocking). Policies requiring OSV, Trivy or comparisons with previous scans cannot be exported yet.
 

@@ -1,3 +1,4 @@
+import { summarizeRun } from "./scannerReview";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
@@ -77,26 +78,42 @@ export function FindingsPage({
   const [review, setReview] = useState("all");
   const [category, setCategory] = useState("all");
   const [scanner, setScanner] = useState("all");
+  const [locationFilter, setLocationFilter] = useState("");
+  const [ruleFilter, setRuleFilter] = useState("");
   const [selected, setSelected] = useState(initialFinding ?? "");
   const [page, setPage] = useState(0);
   const runsById = useMemo(
     () => new Map(runs.map((run) => [run.id, run])),
     [runs],
   );
+  const reviews = useMemo(() => runs.map(run => ({
+    run, overview: summarizeRun(run, findings),
+  })), [runs, findings]);
+  function selectRun(id: string, rule = "", pending = false) {
+    setScanner(id);
+    setReview(pending ? "unreviewed" : "all");
+    setSeverity("all");
+    setCategory("all");
+    setQuery("");
+    setRuleFilter(rule);
+    setLocationFilter("");
+    setSelected("");
+    setPage(0);
+  }
+  const scannerRows = useMemo(() => findings.filter(finding =>
+    scanner === "all" || runsById.get(finding.scannerRunId)?.scannerId === scanner
+  ), [findings, scanner, runsById]);
   const rows = useMemo(
     () =>
       filterFindings(
-        findings.filter(
-          (finding) =>
-            scanner === "all" ||
-            runsById.get(finding.scannerRunId)?.scannerId === scanner,
-        ),
+        scannerRows.filter(row => (!ruleFilter || row.ruleId === ruleFilter) &&
+          (!locationFilter || (row.packageName ?? row.relativePath) === locationFilter)),
         query,
         severity,
         review,
         category,
       ),
-    [findings, query, severity, review, category, scanner, runsById],
+    [scannerRows, query, severity, review, category, ruleFilter, locationFilter],
   );
   const last = Math.max(0, Math.ceil(rows.length / PAGE_SIZE) - 1);
   const currentPage = Math.min(page, last);
@@ -121,14 +138,86 @@ export function FindingsPage({
           >
             <Badge value={value} />
             <p className="mt-2 text-2xl font-semibold">
-              {findings.filter((f) => f.severity === value).length}
+              {scannerRows.filter((f) => f.severity === value).length}
             </p>
           </button>
         ))}
       </div>
+      {reviews.length > 0 && (
+        <Panel title="Scanner review" description="Run totals before filters. Choose a scanner or review pending findings.">
+          <div className="space-y-3">
+            {reviews.map(({run,overview}) => {
+              const name = scannerNames[run.scannerId] ?? run.scannerId;
+              const focused = scanner === run.scannerId;
+              return (
+                <article key={run.id} className={`rounded-xl border p-4 ${focused ? "border-teal-400" : "border-slate-700"}`}>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <strong>{name}</strong>
+                      <Badge value={run.status} />
+                      <span className="text-xs text-slate-400">{run.version ?? "Version unavailable"}</span>
+                    </div>
+                    {!overview.diagnostic && (
+                      <div className="flex flex-wrap gap-2">
+                        <button className={secondary} aria-pressed={focused} onClick={() => selectRun(focused ? "all" : run.scannerId)}>
+                          {focused ? "Show all scanners" : "Focus scanner"}
+                        </button>
+                        <button className={secondary} disabled={!overview.pending} onClick={() => selectRun(run.scannerId, "", true)}>
+                          Review pending · {overview.pending}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-xs text-slate-300">
+                    {overview.diagnostic ? <span>Diagnostics only · no vulnerability verdict</span> : <>
+                      <span>Findings · {overview.total}</span>
+                      <span>Confirmed · {overview.confirmed}</span>
+                      {overview.files > 0 && <span>Files with findings · {overview.files}</span>}
+                    </>}
+                    {overview.counters.map(({label,value}) => <span key={label}>{label} · {value}</span>)}
+                  </div>
+                  {overview.warnings.map(warning =>
+                    <p key={warning} className="mt-2 text-sm text-amber-300">{warning}</p>)}
+                  {run.scannerId === "gitleaks" && <p className="mt-2 text-xs text-slate-400">Secret values are redacted. Review status records a human decision.</p>}
+                  {(focused || runs.length === 1) && overview.packages.length + overview.files > 0 && (
+                    <label className="mt-3 block text-xs">{name} · package or file
+                      <select className={field} value={locationFilter} onChange={event => {
+                        setLocationFilter(event.target.value);
+                        setScanner(run.scannerId);
+                        setSelected("");
+                        setPage(0);
+                      }}>
+                        <option value="">All packages and files</option>
+                        {[...new Set([...overview.packages, ...overview.paths])].map(value =>
+                          <option key={value} value={value}>{value}</option>)}
+                      </select>
+                    </label>
+                  )}
+                  {overview.rules.length > 0 && (focused || runs.length === 1) && (
+                    <label className="mt-3 block text-xs">{name} · rule or advisory
+                      <select className={field} value={focused ? ruleFilter : ""} onChange={event => {
+                        setRuleFilter(event.target.value);
+                        setScanner(run.scannerId);
+                        setSelected("");
+                        setPage(0);
+                      }}>
+                        <option value="">All rules and advisories</option>
+                        {overview.rules.map(([rule,count]) => <option key={rule} value={rule}>{rule} ({count})</option>)}
+                      </select>
+                    </label>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        </Panel>
+      )}
       <Panel
         title="Finding inventory"
-        action={onRetest && <button className={secondary} onClick={onRetest}>Retest scan</button>}
+        action={<div className="flex flex-wrap gap-2">
+          <button className={secondary} onClick={() => selectRun("all")}>Clear filters</button>
+          {onRetest && <button className={secondary} onClick={onRetest}>Retest scan</button>}
+        </div>}
         description="Filter by severity, scanner, category and human review status. Select a row to inspect it."
       >
         <div className="mb-4 grid gap-3 md:grid-cols-2 xl:grid-cols-[minmax(160px,1.8fr)_1fr_1fr_1fr_1fr]">
@@ -145,7 +234,7 @@ export function FindingsPage({
                 setQuery(event.target.value);
                 setPage(0);
               }}
-              placeholder="Search package, rule, CVE…"
+              placeholder="Search file, package, rule, CVE…"
             />
           </label>
           <select
@@ -154,6 +243,9 @@ export function FindingsPage({
             value={scanner}
             onChange={(event) => {
               setScanner(event.target.value);
+              setSelected("");
+              setRuleFilter("");
+              setLocationFilter("");
               setPage(0);
             }}
           >
@@ -246,6 +338,11 @@ export function FindingsPage({
                             : ""}
                           {finding.ruleId}
                         </p>
+                        {!finding.zap && finding.relativePath && (
+                          <p className="mt-1 break-all font-mono text-xs text-teal-300">
+                            {finding.relativePath}{finding.line ? ":" + finding.line : ""}
+                          </p>
+                        )}
                         {finding.zap?.targetUrl && (
                           <p className="mt-1 break-all text-xs text-slate-400">
                             {finding.zap.targetUrl}
@@ -286,7 +383,11 @@ export function FindingsPage({
             title={
               findings.length
                 ? "No matching findings"
-                : "No findings in this scan"
+                : reviews.some(row => row.overview.warnings.length)
+                  ? "No recorded findings · check run warnings"
+                  : reviews.length && reviews.every(row => row.overview.diagnostic)
+                    ? "Diagnostic results are shown above"
+                    : "No findings in this scan"
             }
             description="Adjust filters or select another scan."
           />
@@ -425,6 +526,12 @@ export function FindingsPage({
               </div>
               <div>
                 <p className="app-kicker">Evidence</p>
+                {runsById.get(active.scannerRunId)?.scannerId === "semgrep" && (
+                  <p className="mt-1 text-slate-300">
+                    Static pattern match. Source text and data flow were not retained.
+                    Review the reported location before confirming or dismissing it.
+                  </p>
+                )}
                 <p className="mt-1 text-slate-400">
                   {active.zap
                     ? active.zap.evidencePresent === null

@@ -124,3 +124,38 @@ export const ciRecordSchema = z.object({
   result: ciResultSchema,
 });
 export const ciHistorySchema = z.object({ records: z.array(ciRecordSchema), total: z.number().int().nonnegative() });
+
+export const ciInspectionInputSchema = z.object({
+  consent: z.literal(true),
+  expected: ciWorkflowInputSchema.optional(),
+}).strict();
+export type CiInspectionInput = z.infer<typeof ciInspectionInputSchema>;
+export const ciRemoteRunSchema = z.object({
+  id:z.string().regex(/^[1-9]\d{0,19}$/),
+  attempt:z.string().regex(/^[1-9]\d{0,9}$/),
+  revision:commitShaSchema,
+  event:z.enum(['pull_request','push','workflow_dispatch','other']),
+  status:z.enum(['queued','requested','waiting','pending','in_progress','completed','other']),
+  conclusion:z.enum(['success','failure','cancelled','skipped','timed_out','neutral','action_required','stale','startup_failure','other']).nullable(),
+  createdAt:z.iso.datetime(),
+  summary:z.enum(['not_imported','metadata_match','mismatch']),
+});
+export const ciInspectionSchema = z.object({
+  repository, branch:z.string().min(1).max(200), checkedAt:z.iso.datetime(),
+  file:z.enum(['missing','present','identical','different']),
+  activation:z.enum(['unknown','active','disabled']),
+  workflowId:z.string().regex(/^[1-9]\d{0,19}$/).nullable(),
+  runs:z.array(ciRemoteRunSchema).max(20),
+});
+export type CiInspection = z.infer<typeof ciInspectionSchema>;
+
+export const ciAttemptInputSchema = z.object({consent:z.literal(true),recordId:z.uuid()}).strict();
+export const ciAttemptCheckSchema = z.object({
+  checkedAt:z.iso.datetime(),
+  revision:commitShaSchema,
+  status:ciRemoteRunSchema.shape.status,
+  conclusion:ciRemoteRunSchema.shape.conclusion,
+  matches:z.boolean(),
+  artifact:z.enum(['available','expired','missing','unavailable']),
+});
+export type CiAttemptCheck=z.infer<typeof ciAttemptCheckSchema>;

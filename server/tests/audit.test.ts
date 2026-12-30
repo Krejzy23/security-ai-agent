@@ -9,6 +9,8 @@ import { applyMigrations } from '../src/db/migration.js';
 import { parseConfig } from '../src/config/index.js';
 import { projects } from '../src/db/schema/index.js';
 import { approvedProject, projectSnapshot } from '../src/modules/projects/source.js';
+import { captureDependencies, cyclonedx, inventoryHistory, readInventory } from '../src/modules/projects/dependencies.js';
+import { dependencySnapshotSchema } from '@appsec/shared';
 import { normalizeAudit } from '../src/modules/scanners/npm-audit.js';
 import { ScanService } from '../src/modules/scans/service.js';
 import { executeNpm, inWorkspace, trustedCli } from '../src/modules/scanners/runner.js';
@@ -17,6 +19,23 @@ import pino from 'pino';
 
 const fixture = await readFile(new URL('./fixtures/npm-audit.json', import.meta.url), 'utf8');
 const packages = { 'node_modules/lodash': { version: '4.17.20' } };
+describe('npm update candidates', () => {
+  function hint(value: unknown, declared = true) {
+    const report = JSON.parse(fixture);
+    report.vulnerabilities.lodash.fixAvailable = value;
+    const root = declared ? { dependencies: { lodash: '^4.0.0' } } : {};
+    return normalizeAudit(JSON.stringify(report), 1, { ...packages, '': root }, 'run').findings[0]?.npmFix;
+  }
+  it('only treats manifest declarations as direct dependencies', () => {
+    const target = { name: 'lodash', version: '5.0.0', isSemVerMajor: true };
+    expect(hint(target)).toEqual({ direct:'lodash', available:true, version:'5.0.0', major:true });
+    expect(hint(target,false)?.direct).toBeNull();
+    expect(hint(false)?.available).toBe(false);
+    expect(hint(true)).toMatchObject({available:true,version:null});
+    expect(hint({...target,version:'file:../outside'})).toMatchObject({available:null,version:null});
+  });
+});
+
 const manifest = { name: 'fixture', version: '1.0.0', dependencies: { lodash: '4.17.20' }, scripts: { preaudit: 'exit 2' } };
 const lock = { name: 'fixture', lockfileVersion: 3, packages: { '': manifest, ...packages } };
 
@@ -39,7 +58,8 @@ describe('isolated npm audit', () => {
     database.db.insert(projects).values({ id: projectId, name: 'Fixture', sourceType: 'local', sourceReference: root, createdAt: now, updatedAt: now }).run();
     service = new ScanService(database, parseConfig({ APPROVED_PROJECT_ROOTS: JSON.stringify([root]) }), async (_root, _roots, _cli, _signal, version) => {
       version('10.9.8');
-      return { stdout: fixture, code: 1, packages };
+      const snapshot = await projectSnapshot(root, [root]);
+      return { stdout: fixture, code: 1, packages: snapshot.lock.packages, licenses: snapshot.licenses };
     });
   });
   afterEach(async () => {
@@ -129,17 +149,63 @@ describe('isolated npm audit', () => {
     expect(() => normalizeAudit('{"error":{"summary":"secret"}}', 1, packages, 'run')).toThrow();
     expect(() => normalizeAudit(fixture, 1, {}, 'run')).toThrow();
   });
+  it('keeps license declarations separate from the audit workspace', async () => {
+    const input={...lock,packages:{...lock.packages,'node_modules/lodash':{version:'4.17.20',license:'MIT'}}};
+    await writeFile(join(root,'package-lock.json'),JSON.stringify(input));
+    const snapshot=await projectSnapshot(root,[root]);
+    expect(snapshot.licenses.get('node_modules/lodash')).toBe('MIT');
+    expect(snapshot.lock.packages['node_modules/lodash']).not.toHaveProperty('license');
+  });
+  it('exports only a single supported declaration for the exact locked version',async()=>{
+    await writeFile(join(root,'package-lock.json'),JSON.stringify({
+      ...lock,packages:{...lock.packages,'node_modules/lodash':{version:'4.17.20',license:'MIT'}},
+    }));
+    const scanId=await service.start(projectId);
+    await vi.waitFor(()=>expect(service.get(scanId).status).toBe('completed'));
+    const snapshot=readInventory(database,projectId,scanId);
+    expect(snapshot.components[0]).toMatchObject({direct:true,missing:false,licenses:['MIT']});
+    expect(cyclonedx(snapshot).components[0]).toMatchObject({
+      purl:'pkg:npm/lodash@4.17.20',licenses:[{license:{id:'MIT'}}],
+    });
+    expect(snapshot.components[0]?.matches[0]?.id).toBe(service.findings(scanId)[0]?.id);
+  });
+  it('merges npm aliases by actual identity and omits unsafe license metadata from CycloneDX',()=>{
+    const config=parseConfig({ APPROVED_PROJECT_ROOTS: JSON.stringify([root]) });
+    const module={name:'@org/lib',version:'1.2.3'};
+    const input={'':{devDependencies:{alias:'npm:@org/lib@1.2.3'}},
+      'node_modules/alias':module,'node_modules/x/node_modules/lib':module,
+      'node_modules/other':{version:'2.0.0'},'node_modules/ghp_abcdefgh123456':{version:'3.0.0'}};
+    const licenses=new Map([['node_modules/alias','MIT'],['node_modules/x/node_modules/lib','ISC'],
+      ['node_modules/other','https://private.invalid/key']]);
+    const snapshot=captureDependencies(randomUUID(),input,licenses,[],config);
+    expect(snapshot.omitted).toBe(1);
+    expect(snapshot.components).toHaveLength(2);
+    expect(snapshot.components.find(row=>row.direct)).toMatchObject({name:'@org/lib',instances:2,licenses:['MIT','ISC']});
+    expect(snapshot.components.find(row=>!row.direct)).toMatchObject({unrecognized:true,licenses:[]});
+    const bom=cyclonedx(snapshot);
+    expect(bom.components.find(row=>'group' in row && row.group==='@org')).toMatchObject({name:'lib',purl:'pkg:npm/%40org/lib@1.2.3'});
+    expect(JSON.stringify(bom)).not.toMatch(/private.invalid|ghp_|node_modules|licenses/);
+  });
   it('persists actual normalized fixture results and run provenance', async () => {
     const id = await service.start(projectId);
     await vi.waitFor(() => expect(service.get(id).status).toBe('completed'));
     expect(service.get(id).runs[0]).toMatchObject({ version: '10.9.8', status: 'completed' });
     expect(service.findings(id)).toHaveLength(1);
+    const config=parseConfig({ APPROVED_PROJECT_ROOTS: JSON.stringify([root]) });
+    expect(inventoryHistory(database,projectId,config)).toMatchObject([{scanId:id,captured:true}]);
+    const snapshot=dependencySnapshotSchema.parse(readInventory(database,projectId,id));
+    expect(snapshot.components[0]).toMatchObject({direct:true,missing:true,licenses:[]});
+    expect(snapshot.components[0]?.matches[0]?.id).toBe(service.findings(id)[0]?.id);
+    expect(()=>readInventory(database,randomUUID(),id)).toThrow();
+    service.remove(id);
+    expect(()=>readInventory(database,projectId,id)).toThrow();
   });
   it('distinguishes malformed output from a successful clean scan', async () => {
     service = new ScanService(database, parseConfig({ APPROVED_PROJECT_ROOTS: JSON.stringify([root]) }), async () => ({ stdout: 'malformed', code: 1, packages }));
     const id = await service.start(projectId);
     await vi.waitFor(() => expect(service.get(id).status).toBe('failed'));
     expect(service.findings(id)).toEqual([]);
+    expect(()=>readInventory(database,projectId,id)).toThrow();
     expect(service.get(id).runs[0]?.safeError).toContain('Scanner failed');
   });
   it('cancels a queued and a running job without persisting findings', async () => {
@@ -184,6 +250,41 @@ describe('isolated npm audit', () => {
       expect(stream.text).toContain('"status":"completed"');
       const results = await call(`/api/scans/${id}/findings`, 'GET', headers);
       expect(JSON.parse(results.text).data).toHaveLength(1);
+      const network='/api/projects/'+projectId+'/network';
+      const metrics={hosts:['app.example','static.example'],primary:0,ignored:0,
+        rows:[[0,'GET',200,54,1024],[1,'POST',401,null,null]]};
+      const save=(value:unknown)=>call(network,'POST',headers,JSON.stringify(value));
+      expect((await call(network,'GET')).status).toBe(401);
+      expect((await call(network,'POST',{},JSON.stringify(metrics))).status).toBe(403);
+      const originOnly={Origin:headers.Origin};
+      expect((await call(network,'POST',originOnly,JSON.stringify(metrics))).status).toBe(401);
+      expect((await save({...metrics,raw:'PRIVATE_FIXTURE'})).status).toBe(400);
+      expect((await save({...metrics,hosts:['app.example?token=PRIVATE_FIXTURE','static.example']})).status).toBe(400);
+      expect((await save({...metrics,rows:[[0,'POST',200,1,1,'PRIVATE_FIXTURE']]})).status).toBe(400);
+      expect((await save({...metrics,rows:Array.from({length:5001},()=>metrics.rows[0])})).status).toBe(400);
+      const large = await save({...metrics,rows:Array.from({length:5000},(_,i)=>metrics.rows[i%2])});
+      expect(large.status).toBe(201);
+      expect((await call(network+'/'+JSON.parse(large.text).data.id,'DELETE',headers)).status).toBe(200);
+      const saved=await save(metrics);
+      expect(saved.status).toBe(201);
+      const ref=JSON.parse(saved.text).data;
+      expect(ref).toMatchObject({primaryHost:'app.example',requests:2});
+      const resource=network+'/'+ref.id;
+      expect(JSON.parse((await call(resource,'GET',headers)).text).data).toEqual(metrics);
+      expect(JSON.parse((await call(network,'GET',headers)).text).data).toEqual([ref]);
+      expect((await call('/api/projects/'+randomUUID()+'/network/'+ref.id,'GET',headers)).status).toBe(403);
+      expect((await call(resource,'DELETE',originOnly)).status).toBe(401);
+      expect((await call(resource,'DELETE',headers)).status).toBe(200);
+      expect((await call(resource,'GET',headers)).status).toBe(404);
+      const path='/api/projects/'+projectId+'/dependencies/'+id;
+      expect((await call(path,'GET',{})).status).toBe(401);
+      const inventory=await call(path,'GET',headers);
+      expect(inventory.status).toBe(200);
+      dependencySnapshotSchema.parse(JSON.parse(inventory.text).data);
+      const exportFile=await call(path+'?format=cyclonedx','GET',headers);
+      expect(JSON.parse(exportFile.text)).toMatchObject({bomFormat:'CycloneDX',specVersion:'1.6',version:1,
+        components:[{name:'lodash',version:'4.17.20',type:'library'}]});
+      expect((await call('/api/projects/'+randomUUID()+'/dependencies/'+id,'GET',headers)).status).toBe(404);
     } finally { if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); }
   });
 });

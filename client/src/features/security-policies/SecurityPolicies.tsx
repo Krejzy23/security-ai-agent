@@ -10,6 +10,8 @@ import {
 import {
   gateSeverities,
   staticPolicyScanners,
+  type GateOverview,
+  type GateHistoryFilter,
   type GateEvaluation,
   type ScanGate,
   type SecurityPolicy,
@@ -54,25 +56,55 @@ const assetName = (projects: Project[], id: string) =>
 type Navigate = (page: Page, params?: RouteParams) => void;
 type PolicyHistory = z.infer<typeof policyHistorySchema>;
 
+function PolicyChanges({current,config,enabled}:{
+  current:SecurityPolicy;config:SecurityPolicyConfig;enabled:boolean;
+}) {
+  const before=current.config;
+  const changes:string[]=[];
+  if(current.enabled!==enabled) changes.push(enabled?"Enable policy":"Disable policy");
+  if(before.findingScope!==config.findingScope) changes.push(`Scope: ${before.findingScope} → ${config.findingScope}`);
+  for(const severity of gateSeverities){
+    if(before.limits[severity]!==config.limits[severity]){
+      changes.push(`${severity}: ${before.limits[severity]??"unlimited"} → ${config.limits[severity]??"unlimited"}`);
+    }
+  }
+  for(const scanner of staticPolicyScanners){
+    const was=before.requiredScanners.includes(scanner);
+    const now=config.requiredScanners.includes(scanner);
+    if(was!==now) changes.push((now?"Require ":"Stop requiring ")+scannerNames[scanner]);
+  }
+  if(before.blockSecrets!==config.blockSecrets) changes.push(config.blockSecrets?"Block reported secrets":"Remove secret check");
+  if(before.blockIncomplete!==config.blockIncomplete) changes.push(config.blockIncomplete?"Incomplete coverage → fail":"Incomplete coverage → inconclusive");
+  if(!changes.length) return <p className="text-sm text-slate-400">No changes from v{current.version}.</p>;
+  return <section className="rounded-lg border border-slate-700 p-3 text-sm">
+    <strong>Changes from v{current.version}</strong>
+    <ul className="mt-2 list-inside list-disc">{changes.map(change=><li key={change}>{change}</li>)}</ul>
+  </section>;
+}
+
 function PolicyEditor({
   projectId,
   current,
+  draft,
   onSaved,
 }: {
   projectId: string;
   current: SecurityPolicy | null;
+  draft?: SecurityPolicy;
   onSaved: () => void;
 }) {
-  const [enabled, setEnabled] = useState(current?.enabled ?? true);
+  const [enabled, setEnabled] = useState(draft?.enabled ?? current?.enabled ?? true);
   const [config, setConfig] = useState<SecurityPolicyConfig>(
-    current?.config ?? defaultConfig,
+    draft?.config ?? current?.config ?? defaultConfig,
   );
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [preview,setPreview] = useState<Awaited<ReturnType<typeof securityApi.preview>>>();
   const [saved, setSaved] = useState(false);
   return (
     <form
       className="space-y-5"
+      onChange={() => {setPreview(undefined);setSaved(false);}}
       onSubmit={(event) => {
         event.preventDefault();
         setBusy(true);
@@ -93,6 +125,7 @@ function PolicyEditor({
           .finally(() => setBusy(false));
       }}
     >
+      <fieldset disabled={busy} className="min-w-0 space-y-5">
       <label className="flex items-start gap-3 rounded-xl border border-teal-700/40 bg-teal-950/20 p-4 text-sm">
         <input
           className="mt-1"
@@ -247,9 +280,25 @@ function PolicyEditor({
           Policy revision saved.
         </p>
       )}
+      </fieldset>
+      {current && <PolicyChanges current={current} config={config} enabled={enabled}/>}
+      {draft && <p className="text-sm text-amber-300">Draft based on v{draft.version}. Saving creates a new revision. Historical decisions stay linked to their original rules.</p>}
+      <button type="button" className={secondary} disabled={busy} onClick={()=>{
+        setBusy(true);
+        setError("");
+        setPreview(undefined);
+        void securityApi.preview(projectId,config).then(setPreview)
+          .catch(reason=>setError(message(reason))).finally(()=>setBusy(false));
+      }}>Preview impact</button>
+      {preview && <section className="space-y-2 rounded-lg border border-slate-700 p-3 text-sm" role="status">
+        {preview.recorded && <p>Recorded v{preview.recorded.version} · <Badge value={preview.recorded.outcome}/></p>}
+        <p>Simulation · {formatDate(preview.createdAt)} · {preview.scanId.slice(0,8)} · <Badge value={preview.result.outcome}/></p>
+        <p className="text-xs text-slate-400">Latest finished static scan with these rules enabled. No verdict saved.</p>
+        {preview.result.checks.map((check,index)=><p key={index}><Badge value={check.outcome}/> {check.label} · {check.detail} {check.limit!==null && `(${check.actual??"—"} / ${check.limit})`}</p>)}
+      </section>}
       <button className={primary} disabled={busy}>
         <Save size={16} />
-        {busy ? "Saving…" : `Save policy v${(current?.version ?? 0) + 1}`}
+        {busy ? "Working…" : `Save policy v${(current?.version ?? 0) + 1}`}
       </button>
     </form>
   );
@@ -269,6 +318,7 @@ export function SecurityPoliciesPage({
   refresh: () => void;
 }) {
   const [selected, setSelected] = useState(initialProject ?? "");
+  const [draft,setDraft] = useState<SecurityPolicy>();
   const [history, setHistory] = useState<PolicyHistory>();
   const [error, setError] = useState("");
   const [offset, setOffset] = useState(0);
@@ -327,6 +377,7 @@ export function SecurityPoliciesPage({
             value={project.id}
             onChange={(event) => {
               setSelected(event.target.value);
+              setDraft(undefined);
               setOffset(0);
             }}
           >
@@ -366,15 +417,20 @@ export function SecurityPoliciesPage({
             title="Configure policy"
             description="Define a local deterministic gate for future static scans."
           >
+            <div id="policy-editor" className="scroll-mt-6">
+              {draft && <button className={secondary+" mb-3"} onClick={()=>setDraft(undefined)}>Reset to current revision</button>}
             <PolicyEditor
-              key={`${project.id}:${history.current?.id ?? "new"}`}
+              key={`${project.id}:${history.current?.id ?? "new"}:${draft?.id ?? ""}`}
+              draft={draft?.projectId===project.id ? draft : undefined}
               projectId={project.id}
               current={history.current}
               onSaved={() => {
+                setDraft(undefined);
                 setOffset(0);
                 refresh();
               }}
             />
+            </div>
           </Panel>
           <Panel
             title="Version history"
@@ -395,6 +451,10 @@ export function SecurityPoliciesPage({
                     </summary>
                     <p className="mt-2 text-xs text-slate-400">
                       {formatDate(policy.createdAt)}
+                      {policy.id!==history.current?.id && <button className={secondary+" ml-2"} onClick={()=>{
+                        setDraft(policy);
+                        document.getElementById("policy-editor")?.scrollIntoView({block:"start"});
+                      }}>Load as draft</button>}
                     </p>
                     <p className="mt-2 text-xs">
                       Scope:{" "}
@@ -574,6 +634,7 @@ export function ScanGatePanel({
     };
   }, [scanId, revision, localRevision]);
   const target = gate?.activePolicy;
+  const activeVerdict = gate?.evaluations.find(entry=>entry.policy.id===target?.id);
   const bound = gate?.boundPolicy;
   const evaluate = (policyId: string) => {
     setBusy(true);
@@ -595,13 +656,19 @@ export function ScanGatePanel({
     <Panel
       title="Security Gate"
       description="Local policy result for this recorded static scan. A pass requires complete applicable checks."
-      action={gate && <Badge value={gate.state} />}
+      action={gate && <span className="text-xs">Original decision · <Badge value={gate.state} /></span>}
     >
       <ErrorNotice message={error} />
       {!gate ? (
         !error && <Loading label="Loading security gate…" />
       ) : (
         <div className="space-y-3">
+          {target && target.id !== bound?.id && (
+            <p className="rounded border border-slate-700 p-3 text-sm">
+              Current policy v{target.version} · <Badge value={activeVerdict?.result.outcome??"unevaluated"}/>
+              {!activeVerdict && " · A historical pass does not cover this revision."}
+            </p>
+          )}
           {gate.boundPolicy && (
             <p className="text-xs text-slate-400">
               Bound policy v{gate.boundPolicy.version} ·{" "}
@@ -722,12 +789,18 @@ export function SecurityGatesPage({
     (scan) => scan.mode === "static" && (!asset || scan.projectId === asset),
   );
   const current = eligible.find((scan) => scan.id === selected) ?? eligible[0];
+  const [portfolioError,setPortfolioError]=useState(false);
+  const [portfolio,setPortfolio] = useState<GateOverview>();
+  const [outcome,setOutcome] = useState<GateHistoryFilter["outcome"]>();
+  const [origin,setOrigin] = useState<GateHistoryFilter["origin"]>();
   const [historyRevision, setHistoryRevision] = useState(0);
   useEffect(() => {
     let disposed = false;
     setError("");
+    setEvaluations(undefined);
+    setTotal(0);
     void securityApi
-      .history(offset)
+      .history(offset,{projectId:asset || undefined,outcome,origin})
       .then((value) => {
         if (!disposed) {
           setEvaluations(value.evaluations);
@@ -740,9 +813,61 @@ export function SecurityGatesPage({
     return () => {
       disposed = true;
     };
-  }, [revision, historyRevision, offset, current?.id]);
+  }, [revision, historyRevision, offset, current?.id, asset, origin, outcome]);
+  useEffect(()=>{
+    let active=true;
+    setPortfolioError(false);
+    setPortfolio(undefined);
+    void securityApi.overview().then(rows=>{if(active)setPortfolio(rows);})
+      .catch(()=>{if(active)setPortfolioError(true);});
+    return ()=>{active=false;};
+  },[revision,historyRevision]);
+  const assets = new Map(projects.filter(project=>project.approval!=="revoked").map(project=>[project.id,project]));
+  const overview=portfolio?.filter(row=>assets.has(row.projectId));
+  const passed=overview?.filter(row=>row.state==="passed").length??0;
+  const failed=overview?.filter(row=>row.state==="failed").length??0;
   return (
     <div className="space-y-5">
+      <Panel title="DevSecOps overview" description="Latest static scan per asset under the current policy. CI summaries are unverified and never replace local verdicts.">
+        {!overview && !portfolioError ? <Loading label="Loading gate overview…"/> : !overview ? <button className={secondary} onClick={()=>setHistoryRevision(n=>n+1)}>Reload overview</button> : <>
+          <div className="mb-4 grid grid-cols-3 gap-3">
+            {Object.entries({"Passed":passed,"Failed":failed,"Needs review":overview.length-passed-failed}).map(([label,count])=>
+              <div key={label} className="app-stat"><p className="app-kicker">{label}</p><p className="mt-2 text-2xl">{count}</p></div>)}
+          </div>
+          {!overview.length && <EmptyState title="Register an asset to track policy coverage" />}
+          <div className="app-table-wrap max-h-96">
+            <table className="app-table">
+              <thead><tr><th>Asset / policy</th><th>Latest local gate</th><th>Last CI import · unverified</th><th>Actions</th></tr></thead>
+              <tbody>{overview.map(row=><tr key={row.projectId}>
+                <td>{assets.get(row.projectId)?.name}
+                  <p className="text-xs text-slate-400">{row.policy ? "v"+row.policy.version : "No policy"}</p>
+                </td>
+                <td><Badge value={row.state}/>
+                  {row.scan && <p className="mt-1 text-xs">{row.scan.status} · {row.scan.revision?.slice(0,10) ?? row.scan.id.slice(0,8)}</p>}
+                  <p className="mt-1 text-xs">{row.scan && formatDate(row.scan.createdAt)}</p>
+                  {row.state==="outdated" && <p className="text-xs text-amber-300">Re-evaluate current rules</p>}
+                </td>
+                <td>{row.ci ? <>
+                  <Badge value={row.ci.outcome}/> v{row.ci.version}
+                  <p className="text-xs">{formatDate(row.ci.importedAt)} · {row.ci.current?"Current policy":"Policy changed or disabled"}</p>
+                  <p className="text-xs">{!row.scan?.revision?"Local commit unavailable":row.scan.revision===row.ci.revision?"Matching commit":"Different commit"}</p>
+                </> : "No import"}</td>
+                <td><div className="flex flex-wrap gap-2">
+                  <button className={secondary} onClick={()=>navigate("policies",{projectId:row.projectId})}>Policy</button>
+                  {row.scan && <button className={secondary} onClick={()=>{
+                    setAsset(row.projectId);
+                    setSelected(row.scan?.id ?? "");
+                    setOffset(0);
+                    document.getElementById("gate-review")?.scrollIntoView({block:"start"});
+                  }}>Review</button>}
+                  {assets.get(row.projectId)?.sourceType==="github" && <button className={secondary} onClick={()=>navigate("githubActions",{projectId:row.projectId})}>CI runs</button>}
+                </div></td>
+              </tr>)}</tbody>
+            </table>
+          </div>
+        </>}
+      </Panel>
+      <div id="gate-review" className="scroll-mt-5"/>
       <Panel
         title="Evaluate recorded scan"
         description="Evaluate a configured policy against a recorded static audit. This action reads saved findings only."
@@ -765,6 +890,7 @@ export function SecurityGatesPage({
               value={asset}
               onChange={(event) => {
                 setAsset(event.target.value);
+                setOffset(0);
                 setSelected("");
               }}
             >
@@ -821,10 +947,32 @@ export function SecurityGatesPage({
         }
       >
         <ErrorNotice message={error} />
+        <div className="mb-4 flex flex-wrap items-end gap-3">
+          <button className={secondary} onClick={()=>{
+            setAsset("");setSelected("");setOrigin(undefined);setOutcome(undefined);setOffset(0);
+          }}>Reset filters</button>
+          <label className="text-xs">Asset
+            <select className={field} value={asset} onChange={event=>{setAsset(event.target.value);setSelected("");setOffset(0);}}>
+              <option value="">All assets</option>
+              {projects.map(project=><option key={project.id} value={project.id}>{project.name}</option>)}
+            </select>
+          </label>
+          <label className="text-xs">Outcome
+            <select className={field} value={outcome??""} onChange={event=>{setOutcome((event.target.value||undefined) as GateHistoryFilter["outcome"]);setOffset(0);}}>
+              <option value="">All outcomes</option>
+              <option value="passed">Passed</option><option value="failed">Failed</option><option value="inconclusive">Inconclusive</option>
+            </select>
+          </label>
+          <label className="text-xs">Origin
+            <select className={field} value={origin??""} onChange={event=>{setOrigin((event.target.value||undefined) as GateHistoryFilter["origin"]);setOffset(0);}}>
+              <option value="">All origins</option><option value="manual">Manual</option><option value="automatic">Automatic</option>
+            </select>
+          </label>
+        </div>
         {!evaluations ? (
           !error && <Loading />
         ) : !evaluations.length ? (
-          <EmptyState title="No recorded gate evaluations" />
+          <EmptyState title={asset || outcome || origin ? "No matching gate evaluations" : "No recorded gate evaluations"} />
         ) : (
           <div className="app-table-wrap">
             <table className="app-table">
@@ -851,6 +999,10 @@ export function SecurityGatesPage({
                     </td>
                     <td>
                       <Badge value={row.result.outcome} />
+                      <details className="mt-2 max-w-md text-xs">
+                        <summary className="cursor-pointer">Decision details</summary>
+                        {row.result.checks.map((check,i)=><p key={i} className="mt-2">{check.outcome} · {check.label} · {check.detail}</p>)}
+                      </details>
                     </td>
                     <td className="whitespace-nowrap text-xs">
                       {formatDate(row.evaluatedAt)}

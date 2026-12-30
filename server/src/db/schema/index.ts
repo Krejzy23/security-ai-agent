@@ -59,6 +59,20 @@ export const scannerRuns = sqliteTable('scanner_runs', {
   check('scanner_runs_status', sql`${table.status} in ('queued','running','completed','failed','cancelled','skipped')`),
 ]);
 
+export const networkCaptures = sqliteTable('network_captures', {
+  id: text('id').primaryKey(),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  createdAt: text('created_at').notNull(),
+  primaryHost: text('primary_host').notNull(),
+  requests: integer('requests').notNull(),
+  metrics: text('metrics', { mode: 'json' }).$type<import('@appsec/shared').NetworkInput>().notNull(),
+}, table => [index('capture_project_idx').on(table.projectId, table.createdAt)]);
+
+export const dependencySnapshots = sqliteTable('dependency_snapshots', {
+  scanId: text('scan_id').primaryKey().references(() => scans.id, { onDelete: 'cascade' }),
+  inventory: text('inventory', { mode: 'json' }).notNull().$type<import('@appsec/shared').DependencySnapshot>(),
+});
+
 export const findings = sqliteTable('findings', {
   id: text('id').primaryKey(),
   scannerRunId: text('scanner_run_id').notNull().references(() => scannerRuns.id),
@@ -73,6 +87,7 @@ export const findings = sqliteTable('findings', {
   description: text('description').notNull(),
   relativePath: text('relative_path'),
   line: integer('line'),
+  npmFix: text('npm_fix', { mode: 'json' }).$type<import('@appsec/shared').NpmFix>(),
   packageName: text('package_name'),
   packageVersion: text('package_version'),
   identifiers: text('identifiers', { mode: 'json' }).$type<string[]>().notNull(),
@@ -86,6 +101,22 @@ export const findings = sqliteTable('findings', {
   check('findings_severity', sql`${table.severity} in ('critical','high','medium','low','info','unknown')`),
   check('findings_review_status', sql`${table.reviewStatus} in ('unreviewed','confirmed','false_positive')`),
   check('findings_line', sql`${table.line} is null or ${table.line} > 0`),
+]);
+
+// Report requests have no finding and store usage only, never commentary.
+export const pdfUsage = sqliteTable('pdf_usage', {
+  id: text('id').primaryKey(),
+  scanId: text('scan_id').notNull().references(() => scans.id, { onDelete: 'cascade' }),
+  model: text('model').notNull(),
+  approvedAt: text('approved_at').notNull(),
+  finishedAt: text('finished_at'),
+  estimatedInputTokens: integer('estimated_input_tokens').notNull(),
+  maxOutputTokens: integer('max_output_tokens').notNull(),
+  inputTokens: integer('input_tokens'),
+  outputTokens: integer('output_tokens'),
+}, table => [
+  index('pdf_usage_scan_idx').on(table.scanId),
+  index('pdf_usage_day_idx').on(table.approvedAt),
 ]);
 
 export const aiActions = sqliteTable('ai_actions', {

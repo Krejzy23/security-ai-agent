@@ -88,6 +88,6 @@ export async function auditProject(root: string, roots: string[], cliPath: strin
     if (version.code !== 0 || !/^\d+\.\d+\.\d+$/.test(version.stdout.trim())) throw new ScannerError('version');
     onVersion(version.stdout.trim());
     const result = await executeNpm(cli, 'audit', directory, signal);
-    return { ...result, packages: snapshot.lock.packages };
+    return { ...result, packages: snapshot.lock.packages, licenses: snapshot.licenses };
   });
 }
